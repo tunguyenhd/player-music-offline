@@ -1,5 +1,5 @@
-﻿const APP_VERSION = '1.8.1';
-const CACHE_NAME = 'aura-music-shell-v9';
+﻿const APP_VERSION = '1.9.1';
+const CACHE_NAME = 'aura-music-shell-v12';
 const DB_NAME = 'AuraMusicDB';
 const APP_SHELL = [
   './',

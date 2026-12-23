@@ -500,9 +500,16 @@ button {
 .import-progress-row {
   display: flex;
   justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
   font-size: 0.86rem;
   font-weight: 600;
   margin-bottom: 8px;
+}
+
+.import-progress-row span:last-child {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 progress {
@@ -625,6 +632,17 @@ progress::-webkit-progress-value {
   color: var(--text);
   font-size: 16px;
   font-weight: 500;
+}
+
+.sort-select option,
+.sort-select optgroup {
+  background-color: var(--bg-elevated);
+  color: var(--text);
+}
+
+.sort-select optgroup {
+  color: var(--text-muted);
+  font-weight: 700;
 }
 
 /* Empty State */
@@ -1328,8 +1346,8 @@ html.no-native-switch input[type="checkbox"].ios-switch:checked::after {
   flex-shrink: 0;
   width: 100%;
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  padding: 6px calc(8px + var(--safe-right)) max(8px, var(--safe-bottom)) calc(8px + var(--safe-left));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  padding: 6px calc(4px + var(--safe-right)) max(8px, var(--safe-bottom)) calc(4px + var(--safe-left));
   background: var(--surface-glass);
   backdrop-filter: blur(24px) saturate(180%);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
@@ -1344,12 +1362,14 @@ html.no-native-switch input[type="checkbox"].ios-switch:checked::after {
   justify-content: center;
   gap: 3px;
   min-block-size: 50px;
+  padding: 0 2px;
   border: 0;
   background: transparent;
   color: var(--text-muted);
-  font-size: 0.71rem;
+  font-size: 0.69rem;
   font-weight: 600;
   border-radius: 12px;
+  white-space: nowrap;
   transition: color 0.15s ease;
 }
 
@@ -2668,6 +2688,106 @@ body.kb-open .mini-player {
   .sheet-dialog--tall {
     height: 92dvh;
   }
+}
+
+.sort-select--full {
+  width: 100%;
+  min-block-size: 44px;
+  padding: 0 13px;
+  border-radius: 12px;
+  background-color: var(--bg-elevated);
+  color: var(--text);
+}
+
+/* Download Tab (Paste Link -> Save to Files) */
+.dl-config-banner {
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.16), rgba(56, 189, 248, 0.14));
+  border-color: rgba(99, 102, 241, 0.34);
+}
+
+.dl-card {
+  padding: 16px;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.dl-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.field-label {
+  font-size: 0.84rem;
+  font-weight: 650;
+  color: var(--text-muted);
+}
+
+.dl-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dl-input-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.dl-dest-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.dl-dest-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dl-dest-label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.dl-dest-value {
+  font-size: 0.86rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dl-submit-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.dl-status-box {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.dl-ready-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
 }
 
 /* Users who prefer less transparency: skip expensive backdrop blur */

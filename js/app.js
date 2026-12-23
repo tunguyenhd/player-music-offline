@@ -27,7 +27,7 @@ import {
 import { AudioEngine, EQ_BANDS, EQ_PRESETS } from './audio-engine.js';
 // sample-generator.js is loaded lazily (only when the user asks for demo tracks)
 
-const APP_VERSION = '1.8.1';
+const APP_VERSION = '1.9.1';
 
 // Safe ID generator (works on both HTTPS and HTTP LAN IPs on iOS Safari)
 function makeId(prefix = 'trk') {
@@ -85,7 +85,22 @@ const state = {
   searchTimer: null,
   coverCache: new Map(), // trackId -> full-size cover dataURL (small LRU)
   preloadedNext: null, // { id, objectUrl, coverUrl } fallback when SW controller isn't active yet
-  swAudioReady: false // confirmed via PING_AUDIO_STREAM handshake with SW v8+
+  swAudioReady: false, // confirmed via PING_AUDIO_STREAM handshake with SW v8+
+
+  // Save path & Download from link FE state
+  saveMode: 'files-share', // 'files-share' | 'browser-downloads' | 'custom-folder'
+  saveFolderHandle: null, // FileSystemDirectoryHandle (Desktop Chrome/Edge)
+  saveFolderLabel: 'AuraMusic',
+  saveFilenamePattern: 'artist-title', // 'artist-title' | 'title' | 'original'
+  sessionOnlyImport: false, // true -> play picked files in RAM without saving to IndexedDB
+  sessionTracks: [],
+  sessionBlobs: new Map(), // trackId -> Blob (RAM only)
+  dlApiUrl: '',
+  dlApiToken: '',
+  dlFormat: 'mp3', // 'mp3' | 'm4a' | 'webm' | 'aac' | 'flac' | 'opus' | 'ogg' | 'wav' | '360' | '480' | '720' | '1080'
+  dlHistory: [],
+  dlBusy: false,
+  pendingDownloadedFile: null // { blob, filename, title, artist, mimeType }
 };
 
 const engine = new AudioEngine($('#audio-player'));
@@ -375,7 +390,8 @@ function initPWA() {
 
 // Data Loading & Refresh
 async function loadLibraryData() {
-  state.tracks = await getAllTracks();
+  const dbTracks = await getAllTracks();
+  state.tracks = [...state.sessionTracks, ...dbTracks].sort((a, b) => (b.dateAdded || 0) - (a.dateAdded || 0));
   state.trackMap = new Map(state.tracks.map((t) => [t.id, t]));
   state.playlists = await getAllPlaylists();
 
@@ -392,17 +408,19 @@ async function loadLibraryData() {
 }
 
 async function updateStorageDisplay() {
-  const { libraryBytes, usage, quota } = await getStorageInfo(state.tracks);
-  $('#storage-usage-text').textContent = `${state.tracks.length} bài • ${formatBytes(libraryBytes)}`;
+  const dbTracks = state.tracks.filter((t) => !t.sessionOnly);
+  const { libraryBytes, usage, quota } = await getStorageInfo(dbTracks);
+  const sessionNote = state.sessionTracks.length ? ` (+${state.sessionTracks.length} phiên tạm)` : '';
+  $('#storage-usage-text').textContent = `${dbTracks.length} bài DB • ${formatBytes(libraryBytes)}${sessionNote}`;
   const bar = $('#storage-bar');
   const desc = $('#storage-quota-text');
   if (quota && usage !== null) {
     const pct = Math.min(100, Math.max(1, Math.round((usage / quota) * 100)));
-    bar.value = state.tracks.length ? pct : 0;
+    bar.value = dbTracks.length ? pct : 0;
     desc.textContent = `Tổng dung lượng trình duyệt cấp: ${formatBytes(usage)} / ${formatBytes(quota)} (${pct}%)`;
   } else {
-    bar.value = state.tracks.length ? Math.min(100, Math.round((libraryBytes / (500 * 1024 * 1024)) * 100)) : 0;
-    desc.textContent = 'Tất cả tệp nhạc được lưu cục bộ bằng IndexedDB để nghe không cần mạng.';
+    bar.value = dbTracks.length ? Math.min(100, Math.round((libraryBytes / (500 * 1024 * 1024)) * 100)) : 0;
+    desc.textContent = 'Các bài ở chế độ phiên tạm không chiếm dung lượng IndexedDB.';
   }
 }
 
@@ -471,9 +489,16 @@ async function importFiles(fileList) {
           lyrics: meta.lyrics || '',
           hasCover: Boolean(meta.coverDataUrl),
           coverThumb: meta.coverThumb || null,
-          accentColor: meta.accentColor
+          accentColor: meta.accentColor,
+          sessionOnly: Boolean(state.sessionOnlyImport)
         };
-        await addTrack(trackRecord, buffer, trackRecord.mimeType, meta.coverDataUrl);
+        if (state.sessionOnlyImport) {
+          state.sessionTracks.unshift(trackRecord);
+          state.sessionBlobs.set(trackRecord.id, file);
+          if (meta.coverDataUrl) state.coverCache.set(trackRecord.id, meta.coverDataUrl);
+        } else {
+          await addTrack(trackRecord, buffer, trackRecord.mimeType, meta.coverDataUrl);
+        }
         newlyAdded.push(trackRecord);
         importedCount++;
       } catch (err) {
@@ -509,7 +534,9 @@ async function importFiles(fileList) {
   if (importedCount > 0 && lrcAttachedCount > 0) {
     showToast(`Đã thêm ${importedCount} bài hát & ${lrcAttachedCount} tệp lời`);
   } else if (importedCount > 0) {
-    showToast(`Đã thêm ${importedCount} bài hát vào thư viện offline`);
+    showToast(state.sessionOnlyImport
+      ? `Đã mở ${importedCount} bài trực tiếp từ Tệp (không lưu DB)`
+      : `Đã thêm ${importedCount} bài hát vào thư viện offline`);
   } else if (lrcAttachedCount > 0) {
     showToast(`Đã gắn ${lrcAttachedCount} tệp lời bài hát`);
   }
@@ -650,14 +677,21 @@ async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
   if (!track) return;
 
   // Determine if we can start synchronously (ZERO await before audio.play() — essential for iOS background!)
-  const useSw = canUseSwAudio();
-  const preloaded = (!useSw && state.preloadedNext?.id === track.id) ? state.preloadedNext : null;
+  const sessionBlob = state.sessionBlobs.get(track.id) || null;
+  const useSw = !sessionBlob && canUseSwAudio();
+  const preloaded = (!sessionBlob && !useSw && state.preloadedNext?.id === track.id) ? state.preloadedNext : null;
   if (preloaded) state.preloadedNext = null;
 
   const cachedCover = preloaded?.coverUrl || state.coverCache.get(track.id) || null;
   let playPromise = null;
 
-  if (useSw) {
+  if (sessionBlob) {
+    playPromise = engine.loadTrack(track, sessionBlob, {
+      autoPlay,
+      startAt,
+      artworkUrl: cachedCover
+    });
+  } else if (useSw) {
     playPromise = engine.loadTrackUrl(track, getSwAudioUrl(track.id), {
       autoPlay,
       startAt,
@@ -716,15 +750,21 @@ async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
   preloadNextTrack().catch(() => {});
 
   if (autoPlay) {
-    const updated = await updateTrackMeta(track.id, {
-      playCount: (track.playCount || 0) + 1,
-      lastPlayedAt: Date.now()
-    });
-    if (updated) {
-      state.trackMap.set(track.id, updated);
-      const idx = state.tracks.findIndex((t) => t.id === track.id);
-      if (idx >= 0) state.tracks[idx] = updated;
+    if (track.sessionOnly) {
+      track.playCount = (track.playCount || 0) + 1;
+      track.lastPlayedAt = Date.now();
       renderSmartPlaylistCounts();
+    } else {
+      const updated = await updateTrackMeta(track.id, {
+        playCount: (track.playCount || 0) + 1,
+        lastPlayedAt: Date.now()
+      });
+      if (updated) {
+        state.trackMap.set(track.id, updated);
+        const idx = state.tracks.findIndex((t) => t.id === track.id);
+        if (idx >= 0) state.tracks[idx] = updated;
+        renderSmartPlaylistCounts();
+      }
     }
   }
 }
@@ -811,6 +851,7 @@ function switchTab(tabName) {
     library: 'Thư viện',
     browse: 'Album & Nghệ sĩ',
     playlists: 'Playlist',
+    download: 'Tải nhạc',
     settings: 'Cài đặt'
   };
   $('#view-title').textContent = titles[tabName] || 'Aura Music';
@@ -819,7 +860,11 @@ function switchTab(tabName) {
   if (tabName === 'library') renderLibraryView();
   if (tabName === 'browse') renderBrowseView();
   if (tabName === 'playlists') renderPlaylistsView();
-  if (tabName === 'settings') updateStorageDisplay();
+  if (tabName === 'download') renderDownloadView();
+  if (tabName === 'settings') {
+    updateStorageDisplay();
+    syncSavePathUI();
+  }
   $('#main-content').scrollTop = 0;
 }
 
@@ -1578,6 +1623,471 @@ async function toggleFavorite(trackId) {
   showToast(updated.isFavorite ? 'Đã thêm vào Yêu thích' : 'Đã bỏ khỏi Yêu thích');
 }
 
+// ============================================================================
+// Save Path Manager & Download from Link (FE — saves directly to Files/Folder, NOT IndexedDB)
+// ============================================================================
+
+function sanitizeFileName(name, fallback = 'audio.mp3') {
+  const cleaned = String(name || '')
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || fallback;
+}
+
+function buildTargetFilename({ title, artist, originalName, ext }) {
+  const cleanExt = (ext || 'mp3').replace(/^\./, '').toLowerCase();
+  let base = '';
+  if (state.saveFilenamePattern === 'original' && originalName) {
+    base = originalName.replace(/\.[^/.]+$/, '');
+  } else if (state.saveFilenamePattern === 'title' && title) {
+    base = title;
+  } else if (artist && title) {
+    base = `${artist} - ${title}`;
+  } else {
+    base = title || (originalName ? originalName.replace(/\.[^/.]+$/, '') : `AuraMusic-${Date.now()}`);
+  }
+  return sanitizeFileName(`${base}.${cleanExt}`, `AuraMusic.${cleanExt}`);
+}
+
+function parseFilenameFromHeader(disposition) {
+  if (!disposition) return null;
+  const utf8Match = /filename\*\s*=\s*UTF-8''([^;\r\n]+)/i.exec(disposition);
+  if (utf8Match) {
+    try { return decodeURIComponent(utf8Match[1].replace(/['"]/g, '').trim()); } catch {}
+  }
+  const plainMatch = /filename\s*=\s*"?([^";\r\n]+)"?/i.exec(disposition);
+  return plainMatch ? plainMatch[1].trim() : null;
+}
+
+function getSaveDestinationLabel() {
+  const folderHint = (state.saveFolderLabel || 'AuraMusic').trim();
+  if (state.saveMode === 'custom-folder') {
+    if (state.saveFolderHandle?.name) {
+      return `Thư mục: ${state.saveFolderHandle.name}`;
+    }
+    return `Tệp (iPhone) • Thư mục gợi ý: ${folderHint}`;
+  }
+  if (state.saveMode === 'browser-downloads') {
+    return 'Thư mục Tải về (Downloads) mặc định';
+  }
+  return `Tệp (iPhone / Share Sheet) • ${folderHint}`;
+}
+
+function syncSavePathUI() {
+  for (const btn of $$('[data-save-mode]')) {
+    btn.classList.toggle('is-active', btn.dataset.saveMode === state.saveMode);
+  }
+
+  const supportsDirPicker = typeof window.showDirectoryPicker === 'function';
+  const summaryEl = $('#save-path-summary');
+  if (state.saveMode === 'files-share') {
+    summaryEl.textContent = 'Mở bảng Chia sẻ của iPhone để chọn đúng thư mục trong ứng dụng Tệp (không lưu vào DB).';
+  } else if (state.saveMode === 'browser-downloads') {
+    summaryEl.textContent = 'Tải thẳng xuống thư mục Tải về (Downloads) của trình duyệt / Safari.';
+  } else {
+    summaryEl.textContent = supportsDirPicker
+      ? 'Ghi tệp trực tiếp vào thư mục bạn chọn trên thiết bị qua File System API.'
+      : 'Trên iPhone/Safari, iOS không cho web tự ghi thư mục hệ thống — app sẽ mở bảng "Lưu vào Tệp" kèm tên thư mục gợi ý bên dưới.';
+  }
+
+  const chosenEl = $('#chosen-folder-text');
+  if (state.saveFolderHandle?.name) {
+    chosenEl.textContent = `Đã chọn: ${state.saveFolderHandle.name} (ghi trực tiếp)`;
+  } else if (!supportsDirPicker) {
+    chosenEl.textContent = `iOS/Safari dùng bảng Lưu vào Tệp (gợi ý: ${state.saveFolderLabel || 'AuraMusic'})`;
+  } else {
+    chosenEl.textContent = 'Chưa chọn thư mục — nhấn "Chọn đường dẫn" để chọn thư mục lưu';
+  }
+
+  $('#btn-pick-folder').textContent = state.saveFolderHandle?.name ? 'Đổi thư mục' : 'Chọn đường dẫn';
+  $('#save-folder-label').value = state.saveFolderLabel || '';
+  $('#save-filename-pattern').value = state.saveFilenamePattern || 'artist-title';
+  $('#session-only-toggle').checked = Boolean(state.sessionOnlyImport);
+  $('#dl-api-url').value = state.dlApiUrl || '';
+  $('#dl-api-token').value = state.dlApiToken || '';
+
+  const destEl = $('#dl-dest-text');
+  if (destEl) destEl.textContent = getSaveDestinationLabel();
+  const banner = $('#dl-api-banner');
+  if (banner) banner.hidden = Boolean(state.dlApiUrl && state.dlApiUrl.trim());
+}
+
+const DL_FORMAT_META = {
+  mp3:  { format: 'mp3',  quality: '320',  ext: 'mp3',  label: 'MP3',        hint: 'MP3 320kbps — Phổ biến nhất, tương thích mọi thiết bị' },
+  m4a:  { format: 'm4a',  quality: '256',  ext: 'm4a',  label: 'M4A',        hint: 'M4A (AAC) — Tối ưu nhất cho iPhone, giải mã phần cứng nhẹ pin' },
+  webm: { format: 'webm', quality: 'best', ext: 'webm', label: 'WEBM',       hint: 'WEBM (Opus gốc) — Giữ nguyên luồng nguồn, kén Safari iOS' },
+  aac:  { format: 'aac',  quality: '256',  ext: 'aac',  label: 'AAC',        hint: 'AAC — Âm thanh sắc nét, dung lượng gọn' },
+  flac: { format: 'flac', quality: 'best', ext: 'flac', label: 'FLAC',       hint: 'FLAC — Không nén thêm từ nguồn, dung lượng lớn (~25–35 MB/bài)' },
+  opus: { format: 'opus', quality: 'best', ext: 'opus', label: 'OPUS',       hint: 'OPUS — Hiệu quả nén cao, giữ nguyên dải 20kHz' },
+  ogg:  { format: 'ogg',  quality: 'best', ext: 'ogg',  label: 'OGG',        hint: 'OGG Vorbis — Định dạng mở cho máy tính & Android' },
+  wav:  { format: 'wav',  quality: 'best', ext: 'wav',  label: 'WAV',        hint: 'WAV PCM — Không nén, dung lượng rất lớn (~45 MB/bài)' },
+  360:  { format: '360',  quality: '360',  ext: 'mp4',  label: 'MP4 (360p)', hint: 'Video MP4 360p — Nhẹ, tải nhanh' },
+  480:  { format: '480',  quality: '480',  ext: 'mp4',  label: 'MP4 (480p)', hint: 'Video MP4 480p — Tiêu chuẩn' },
+  720:  { format: '720',  quality: '720',  ext: 'mp4',  label: 'MP4 (720p)', hint: 'Video MP4 HD 720p' },
+  1080: { format: '1080', quality: '1080', ext: 'mp4',  label: 'MP4 (1080p)', hint: 'Video MP4 Full HD 1080p' }
+};
+
+function syncDlFormatUI() {
+  const sel = $('#dl-format-select');
+  if (!DL_FORMAT_META[state.dlFormat]) state.dlFormat = 'mp3';
+  if (sel) sel.value = state.dlFormat;
+  const hint = $('#dl-format-hint');
+  if (hint) hint.textContent = DL_FORMAT_META[state.dlFormat].hint;
+}
+
+function renderDownloadView() {
+  syncSavePathUI();
+  syncDlFormatUI();
+  renderDownloadHistory();
+}
+
+function renderDownloadHistory() {
+  const listEl = $('#dl-history-list');
+  const clearBtn = $('#btn-clear-dl-history');
+  if (!state.dlHistory.length) {
+    clearBtn.hidden = true;
+    listEl.innerHTML = `<li class="empty-state"><p>Chưa có tệp nào được tải xuống. Dán link YouTube ở trên hoặc nhấn <strong>Thử lưu tệp</strong> để kiểm tra lưu về ứng dụng Tệp.</p></li>`;
+    return;
+  }
+
+  clearBtn.hidden = false;
+  listEl.innerHTML = state.dlHistory.map((item) => `
+    <li class="group-row">
+      <div class="track-text">
+        <span class="track-title">${escapeHtml(item.filename || item.title)}</span>
+        <span class="track-sub">${escapeHtml(item.formatLabel || item.format)} • ${formatBytes(item.size)} • ${escapeHtml(item.dest || 'Tệp')}</span>
+      </div>
+      ${item.url ? `<button type="button" class="chip-btn chip-btn--subtle" data-dl-refill="${escapeHtml(item.url)}">Dùng lại</button>` : ''}
+    </li>
+  `).join('');
+}
+
+function pushDownloadHistory(entry) {
+  state.dlHistory = [entry, ...state.dlHistory].slice(0, 30);
+  setSetting('dlHistory', state.dlHistory).catch(() => {});
+  renderDownloadHistory();
+}
+
+async function saveBlobToDevice(blob, filename, { allowShare = true } = {}) {
+  const safeName = sanitizeFileName(filename, 'AuraMusic.mp3');
+
+  // 1. Direct write into picked OS folder (Desktop Chrome/Edge File System Access API)
+  if (state.saveMode === 'custom-folder' && state.saveFolderHandle) {
+    try {
+      let perm = await state.saveFolderHandle.queryPermission({ mode: 'readwrite' });
+      if (perm !== 'granted') {
+        perm = await state.saveFolderHandle.requestPermission({ mode: 'readwrite' });
+      }
+      if (perm === 'granted') {
+        const fileHandle = await state.saveFolderHandle.getFileHandle(safeName, { create: true });
+        const writable = await fileHandle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        showToast(`Đã lưu "${safeName}" vào thư mục "${state.saveFolderHandle.name}"`);
+        return { saved: true, method: 'folder', dest: state.saveFolderHandle.name };
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') return { saved: false, method: 'cancelled' };
+      console.warn('Direct folder write failed, falling back:', err);
+    }
+  }
+
+  // 2. Native iOS Share Sheet ("Save to Files" / "Lưu vào Tệp") — works reliably inside iOS Standalone PWA!
+  if (allowShare && (state.saveMode === 'files-share' || (state.saveMode === 'custom-folder' && !state.saveFolderHandle))) {
+    try {
+      const file = new File([blob], safeName, { type: blob.type || guessMimeType(safeName) });
+      if (typeof navigator.share === 'function' && (!navigator.canShare || navigator.canShare({ files: [file] }))) {
+        await navigator.share({
+          files: [file],
+          title: safeName
+        });
+        showToast(`Đã mở bảng Lưu vào Tệp cho "${safeName}"`);
+        return { saved: true, method: 'share', dest: state.saveFolderLabel || 'Tệp (iPhone)' };
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        showToast('Đã hủy lưu tệp');
+        return { saved: false, method: 'cancelled' };
+      }
+      if (err?.name === 'NotAllowedError') {
+        // Async fetch exceeded iOS gesture window — let the user tap the ready "Lưu vào Tệp" button
+        showToast('Tệp đã sẵn sàng — nhấn "Lưu vào Tệp" để chọn thư mục trên iPhone');
+        return { saved: false, method: 'needs-gesture' };
+      }
+    }
+  }
+
+  // 3. Standard browser download to Downloads folder
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = safeName;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  showToast(`Đang tải "${safeName}" về thư mục Tải về`);
+  return { saved: true, method: 'download', dest: 'Thư mục Tải về' };
+}
+
+async function exportTrackToFile(trackId) {
+  const track = state.trackMap.get(trackId);
+  if (!track) return;
+  const blob = state.sessionBlobs.get(trackId) || await getTrackAudioBlob(trackId);
+  if (!blob) {
+    showToast('Không tìm thấy dữ liệu âm thanh để lưu');
+    return;
+  }
+  const ext = (track.fileName?.split('.').pop() || (track.mimeType?.includes('mp4') ? 'm4a' : track.mimeType?.includes('wav') ? 'wav' : 'mp3')).toLowerCase();
+  const filename = buildTargetFilename({
+    title: track.title,
+    artist: track.artist,
+    originalName: track.fileName,
+    ext
+  });
+  await saveBlobToDevice(blob, filename);
+}
+
+function setDlStatus({ visible = true, text = '', pct = 0, ready = false }) {
+  const box = $('#dl-status-box');
+  box.hidden = !visible;
+  if (!visible) return;
+  $('#dl-status-text').textContent = text;
+  $('#dl-status-pct').textContent = `${Math.round(pct)}%`;
+  $('#dl-progress-bar').value = Math.max(0, Math.min(100, pct));
+  $('#dl-ready-actions').hidden = !ready;
+}
+
+async function readResponseBlobWithProgress(response, onProgress) {
+  const total = Number(response.headers.get('content-length')) || 0;
+  const contentType = response.headers.get('content-type') || 'audio/mpeg';
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const blob = await response.blob();
+    onProgress(100);
+    return blob;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.byteLength;
+    if (total > 0) {
+      onProgress(Math.min(99, Math.round((loaded / total) * 100)));
+    } else {
+      onProgress(Math.min(95, 25 + Math.round(loaded / 100000)));
+    }
+  }
+  onProgress(100);
+  return new Blob(chunks, { type: contentType });
+}
+
+async function startLinkDownload(rawUrl) {
+  if (state.dlBusy) return;
+  const urlStr = (rawUrl || '').trim();
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(urlStr);
+    if (!['http:', 'https:'].includes(parsedUrl.protocol)) throw new Error('Invalid protocol');
+  } catch {
+    showToast('Vui lòng nhập đường dẫn hợp lệ (https://...)');
+    return;
+  }
+
+  const chosen = DL_FORMAT_META[state.dlFormat] || DL_FORMAT_META.mp3;
+  const isDirectAudio = /\.(mp3|m4a|aac|wav|flac|ogg|opus)(\?.*)?$/i.test(parsedUrl.pathname);
+
+  if (!state.dlApiUrl && !isDirectAudio) {
+    showToast('Cần cấu hình URL Backend / Cloudflare Worker trong Cài đặt trước');
+    $('#dl-api-banner').hidden = false;
+    return;
+  }
+
+  state.dlBusy = true;
+  state.pendingDownloadedFile = null;
+  $('#btn-start-download').disabled = true;
+  setDlStatus({ visible: true, text: 'Đang gửi yêu cầu trích xuất âm thanh...', pct: 8, ready: false });
+
+  try {
+    let blob;
+    let filename = '';
+    let title = '';
+    let artist = '';
+
+    if (isDirectAudio && !state.dlApiUrl) {
+      const resp = await fetch(urlStr);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const headerName = parseFilenameFromHeader(resp.headers.get('content-disposition'));
+      const pathName = decodeURIComponent(parsedUrl.pathname.split('/').pop() || '');
+      blob = await readResponseBlobWithProgress(resp, (p) => {
+        setDlStatus({ visible: true, text: 'Đang tải tệp âm thanh...', pct: p, ready: false });
+      });
+      filename = sanitizeFileName(headerName || pathName || `audio.${chosen.ext}`);
+      title = filename.replace(/\.[^/.]+$/, '');
+    } else {
+      const headers = { 'Content-Type': 'application/json' };
+      if (state.dlApiToken) headers.Authorization = `Bearer ${state.dlApiToken}`;
+
+      const resp = await fetch(state.dlApiUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          url: urlStr,
+          format: chosen.format,
+          quality: chosen.quality,
+          filenamePattern: state.saveFilenamePattern
+        })
+      });
+
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        throw new Error(errText ? `Lỗi API (${resp.status}): ${errText.slice(0, 120)}` : `Lỗi API HTTP ${resp.status}`);
+      }
+
+      const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+      if (ctype.includes('application/json')) {
+        let data = await resp.json();
+        title = data.title || '';
+        artist = data.artist || '';
+
+        // Support async job polling backends ({ id, progressUrl })
+        if (!data.downloadUrl && data.progressUrl) {
+          let attempts = 0;
+          while (attempts < 90) {
+            attempts++;
+            await new Promise((r) => setTimeout(r, 1500));
+            const pHeaders = state.dlApiToken ? { Authorization: `Bearer ${state.dlApiToken}` } : {};
+            const pResp = await fetch(data.progressUrl, { headers: pHeaders, cache: 'no-store' });
+            if (!pResp.ok) throw new Error(`Lỗi kiểm tra tiến độ (${pResp.status})`);
+            const pData = await pResp.json();
+            const rawProg = Number(pData.progress || 0);
+            const pct = rawProg > 100 ? Math.min(90, Math.round(rawProg / 11.5)) : Math.min(90, rawProg);
+            setDlStatus({ visible: true, text: pData.text || 'Đang chuyển mã âm thanh...', pct: Math.max(15, pct), ready: false });
+            if (pData.error) throw new Error(pData.error);
+            if (pData.downloadUrl || pData.download_url) {
+              data = { ...data, ...pData, downloadUrl: pData.downloadUrl || pData.download_url };
+              break;
+            }
+          }
+        }
+
+        const dlUrl = data.downloadUrl || data.download_url || data.url;
+        if (!dlUrl) throw new Error(data.error || 'Backend không trả về liên kết tải tệp');
+
+        setDlStatus({ visible: true, text: 'Đang tải tệp về thiết bị...', pct: 60, ready: false });
+        const fileResp = await fetch(dlUrl);
+        if (!fileResp.ok) throw new Error(`Không thể tải tệp (${fileResp.status})`);
+        const headerName = parseFilenameFromHeader(fileResp.headers.get('content-disposition'));
+        blob = await readResponseBlobWithProgress(fileResp, (p) => {
+          setDlStatus({ visible: true, text: 'Đang tải tệp về thiết bị...', pct: Math.max(60, p), ready: false });
+        });
+        filename = buildTargetFilename({
+          title: data.title || title,
+          artist: data.artist || artist,
+          originalName: data.filename || headerName,
+          ext: chosen.ext
+        });
+      } else {
+        // Direct audio stream returned by Worker/Backend
+        const headerName = parseFilenameFromHeader(resp.headers.get('content-disposition'));
+        title = decodeURIComponent(resp.headers.get('x-track-title') || '');
+        artist = decodeURIComponent(resp.headers.get('x-track-artist') || '');
+        blob = await readResponseBlobWithProgress(resp, (p) => {
+          setDlStatus({ visible: true, text: 'Đang nhận tệp âm thanh...', pct: p, ready: false });
+        });
+        filename = buildTargetFilename({
+          title,
+          artist,
+          originalName: headerName,
+          ext: chosen.ext
+        });
+      }
+    }
+
+    state.pendingDownloadedFile = {
+      blob,
+      filename,
+      title: title || filename.replace(/\.[^/.]+$/, ''),
+      artist: artist || 'Tải từ Liên kết',
+      mimeType: blob.type || guessMimeType(filename)
+    };
+
+    const result = await saveBlobToDevice(blob, filename);
+    setDlStatus({
+      visible: true,
+      text: result.saved
+        ? `Hoàn tất: ${filename}`
+        : `Sẵn sàng lưu: ${filename}`,
+      pct: 100,
+      ready: true
+    });
+
+    pushDownloadHistory({
+      id: makeId('dl'),
+      url: urlStr,
+      title: state.pendingDownloadedFile.title,
+      filename,
+      format: state.dlFormat,
+      formatLabel: chosen.label,
+      size: blob.size,
+      dest: result.dest || getSaveDestinationLabel(),
+      date: Date.now()
+    });
+  } catch (err) {
+    console.error('Download failed:', err);
+    setDlStatus({ visible: true, text: `Lỗi: ${err.message || 'Không thể tải tệp'}`, pct: 0, ready: false });
+    showToast(err.message || 'Không thể tải tệp từ liên kết này');
+  } finally {
+    state.dlBusy = false;
+    $('#btn-start-download').disabled = false;
+  }
+}
+
+async function testDemoFileSave() {
+  setDlStatus({ visible: true, text: 'Đang tạo tệp nhạc mẫu để kiểm tra lưu...', pct: 45, ready: false });
+  const { generateDemoTracks } = await import('./sample-generator.js');
+  const demo = generateDemoTracks()[0];
+  const blob = new Blob([demo.buffer], { type: 'audio/wav' });
+  const filename = buildTargetFilename({
+    title: demo.meta.title,
+    artist: demo.meta.artist,
+    originalName: demo.meta.fileName,
+    ext: 'wav'
+  });
+
+  state.pendingDownloadedFile = {
+    blob,
+    filename,
+    title: demo.meta.title,
+    artist: demo.meta.artist,
+    mimeType: 'audio/wav'
+  };
+
+  const result = await saveBlobToDevice(blob, filename);
+  setDlStatus({
+    visible: true,
+    text: result.saved ? `Đã xuất mẫu: ${filename}` : `Sẵn sàng lưu mẫu: ${filename}`,
+    pct: 100,
+    ready: true
+  });
+
+  pushDownloadHistory({
+    id: makeId('dl'),
+    url: '',
+    title: demo.meta.title,
+    filename,
+    format: 'demo-wav',
+    formatLabel: 'Demo WAV',
+    size: blob.size,
+    dest: result.dest || getSaveDestinationLabel(),
+    date: Date.now()
+  });
+}
+
 // Bind All Event Listeners
 function bindEvents() {
   // File inputs
@@ -2290,6 +2800,8 @@ function bindEvents() {
       openPlaylistPicker(tid);
     } else if (action === 'toggle-fav') {
       await toggleFavorite(tid);
+    } else if (action === 'save-file') {
+      await exportTrackToFile(tid);
     } else if (action === 'edit-meta') {
       openEditTrackDialog(tid);
     } else if (action === 'import-lrc') {
@@ -2301,12 +2813,19 @@ function bindEvents() {
       if (!track) return;
       const ok = await askConfirm({
         title: `Xóa "${track.title}"?`,
-        message: 'Bài hát sẽ bị xóa khỏi bộ nhớ offline của ứng dụng trên thiết bị này.',
+        message: track.sessionOnly
+          ? 'Bài hát sẽ bị gỡ khỏi danh sách phiên hiện tại (tệp gốc trên máy không bị xóa).'
+          : 'Bài hát sẽ bị xóa khỏi bộ nhớ offline của ứng dụng trên thiết bị này.',
         okLabel: 'Xóa bài hát'
       });
       if (ok) {
         const wasCurrent = getCurrentTrack()?.id === tid;
-        await deleteTrack(tid);
+        if (track.sessionOnly) {
+          state.sessionTracks = state.sessionTracks.filter((t) => t.id !== tid);
+          state.sessionBlobs.delete(tid);
+        } else {
+          await deleteTrack(tid);
+        }
         state.coverCache.delete(tid);
         evictSwAudioCache(tid);
         clearPreloadedNext();
@@ -2428,6 +2947,184 @@ function bindEvents() {
     });
   }
 
+  // Save Path & Download Settings Events
+  for (const btn of $$('[data-save-mode]')) {
+    btn.addEventListener('click', () => {
+      state.saveMode = btn.dataset.saveMode;
+      setSetting('saveMode', state.saveMode).catch(() => {});
+      syncSavePathUI();
+      showToast(`Đã chọn lưu về: ${getSaveDestinationLabel()}`);
+    });
+  }
+
+  $('#btn-pick-folder').addEventListener('click', async () => {
+    if (typeof window.showDirectoryPicker === 'function') {
+      try {
+        const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+        state.saveFolderHandle = handle;
+        state.saveMode = 'custom-folder';
+        state.saveFolderLabel = handle.name;
+        await Promise.all([
+          setSetting('saveFolderHandle', handle).catch(() => {}),
+          setSetting('saveMode', 'custom-folder').catch(() => {}),
+          setSetting('saveFolderLabel', handle.name).catch(() => {})
+        ]);
+        syncSavePathUI();
+        showToast(`Đã chọn thư mục lưu: ${handle.name}`);
+      } catch (err) {
+        if (err?.name !== 'AbortError') showToast('Không thể chọn thư mục trên trình duyệt này');
+      }
+    } else {
+      state.saveMode = 'files-share';
+      setSetting('saveMode', 'files-share').catch(() => {});
+      syncSavePathUI();
+      $('#save-folder-label').focus();
+      showToast('iPhone dùng bảng "Lưu vào Tệp" — hãy nhập tên thư mục gợi ý bên dưới');
+    }
+  });
+
+  $('#save-folder-label').addEventListener('change', (e) => {
+    state.saveFolderLabel = e.target.value.trim() || 'AuraMusic';
+    setSetting('saveFolderLabel', state.saveFolderLabel).catch(() => {});
+    syncSavePathUI();
+  });
+
+  $('#save-filename-pattern').addEventListener('change', (e) => {
+    state.saveFilenamePattern = e.target.value;
+    setSetting('saveFilenamePattern', state.saveFilenamePattern).catch(() => {});
+    showToast('Đã cập nhật định dạng tên tệp');
+  });
+
+  $('#session-only-toggle').addEventListener('change', (e) => {
+    state.sessionOnlyImport = e.target.checked;
+    setSetting('sessionOnlyImport', state.sessionOnlyImport).catch(() => {});
+    showToast(state.sessionOnlyImport
+      ? 'Đã bật: Chọn tệp sẽ phát trực tiếp (không lưu DB)'
+      : 'Đã tắt: Tệp mới sẽ được lưu offline vào app');
+  });
+
+  $('#btn-save-dl-config').addEventListener('click', async () => {
+    state.dlApiUrl = $('#dl-api-url').value.trim();
+    state.dlApiToken = $('#dl-api-token').value.trim();
+    await Promise.all([
+      setSetting('dlApiUrl', state.dlApiUrl),
+      setSetting('dlApiToken', state.dlApiToken)
+    ]);
+    syncSavePathUI();
+    showToast(state.dlApiUrl ? 'Đã lưu cấu hình URL tải nhạc' : 'Đã xóa cấu hình URL tải nhạc');
+  });
+
+  $('#btn-test-dl-config').addEventListener('click', async () => {
+    const url = $('#dl-api-url').value.trim();
+    if (!url) {
+      showToast('Hãy nhập URL Backend / Cloudflare Worker trước');
+      return;
+    }
+    showToast('Đang kiểm tra kết nối API...');
+    try {
+      const resp = await fetch(url, { method: 'OPTIONS' }).catch(() => fetch(url, { method: 'HEAD' }));
+      showToast(resp ? `Máy chủ phản hồi (HTTP ${resp.status})` : 'Không thể kết nối tới URL này');
+    } catch {
+      showToast('Không thể kết nối tới URL này (kiểm tra HTTPS & CORS)');
+    }
+  });
+
+  // Download Tab Events
+  const dlUrlInput = $('#dl-url-input');
+  const dlClearBtn = $('#btn-dl-clear');
+  const syncDlClear = () => { dlClearBtn.hidden = !dlUrlInput.value; };
+  dlUrlInput.addEventListener('input', syncDlClear);
+  dlUrlInput.addEventListener('focus', () => document.body.classList.add('kb-open'));
+  dlUrlInput.addEventListener('blur', () => document.body.classList.remove('kb-open'));
+
+  dlClearBtn.addEventListener('click', () => {
+    dlUrlInput.value = '';
+    syncDlClear();
+    dlUrlInput.focus();
+  });
+
+  $('#btn-dl-paste').addEventListener('click', async () => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        const text = (await navigator.clipboard.readText()).trim();
+        if (text) {
+          dlUrlInput.value = text;
+          syncDlClear();
+          showToast('Đã dán liên kết từ bộ nhớ tạm');
+          return;
+        }
+      }
+      dlUrlInput.focus();
+      showToast('Chạm giữ vào ô nhập để Dán trên iPhone');
+    } catch {
+      dlUrlInput.focus();
+      showToast('Chạm giữ vào ô nhập để Dán trên iPhone');
+    }
+  });
+
+  $('#dl-format-select').addEventListener('change', (e) => {
+    state.dlFormat = e.target.value;
+    setSetting('dlFormat', state.dlFormat).catch(() => {});
+    syncDlFormatUI();
+  });
+
+  const gotoSaveSettings = () => {
+    switchTab('settings');
+    setTimeout(() => {
+      $('#save-path-summary')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 60);
+  };
+  $('#btn-dl-goto-settings').addEventListener('click', gotoSaveSettings);
+  $('#btn-dl-change-dest').addEventListener('click', gotoSaveSettings);
+
+  $('#dl-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    startLinkDownload(dlUrlInput.value);
+  });
+
+  $('#btn-dl-demo-file').addEventListener('click', testDemoFileSave);
+
+  $('#btn-dl-save-now').addEventListener('click', () => {
+    if (!state.pendingDownloadedFile) return;
+    saveBlobToDevice(state.pendingDownloadedFile.blob, state.pendingDownloadedFile.filename);
+  });
+
+  $('#btn-dl-play-temp').addEventListener('click', async () => {
+    if (!state.pendingDownloadedFile) return;
+    engine.unlock();
+    const { blob, filename, title, artist, mimeType } = state.pendingDownloadedFile;
+    const tempFile = new File([blob], filename, { type: mimeType });
+    const prevMode = state.sessionOnlyImport;
+    state.sessionOnlyImport = true;
+    try {
+      await importFiles([tempFile]);
+      const latest = state.sessionTracks[0];
+      if (latest) {
+        if (title) latest.title = title;
+        if (artist) latest.artist = artist;
+        const ids = state.tracks.map((t) => t.id);
+        await startQueue(ids, Math.max(0, ids.indexOf(latest.id)), 'Phát tạm từ tệp tải', { autoPlay: true });
+      }
+    } finally {
+      state.sessionOnlyImport = prevMode;
+    }
+  });
+
+  $('#btn-clear-dl-history').addEventListener('click', () => {
+    state.dlHistory = [];
+    setSetting('dlHistory', []).catch(() => {});
+    renderDownloadHistory();
+    showToast('Đã xóa lịch sử tải');
+  });
+
+  $('#dl-history-list').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-dl-refill]');
+    if (!btn) return;
+    dlUrlInput.value = btn.dataset.dlRefill;
+    syncDlClear();
+    dlUrlInput.focus();
+  });
+
   $('#btn-check-update').addEventListener('click', async () => {
     showToast('Đang kiểm tra bản cập nhật...');
     try {
@@ -2452,6 +3149,8 @@ function bindEvents() {
     if (ok) {
       engine.pause();
       await clearAllTracks();
+      state.sessionTracks = [];
+      state.sessionBlobs.clear();
       state.coverCache.clear();
       evictSwAudioCache(null);
       clearPreloadedNext();
@@ -2555,7 +3254,16 @@ async function init() {
     savedEqGains,
     lastTrackId,
     lastPosition,
-    lastQueueIds
+    lastQueueIds,
+    savedSaveMode,
+    savedFolderHandle,
+    savedFolderLabel,
+    savedFilenamePattern,
+    savedSessionOnly,
+    savedDlApiUrl,
+    savedDlApiToken,
+    savedDlFormat,
+    savedDlHistory
   ] = await Promise.all([
     getSetting('theme', 'dark'),
     getSetting('shuffle', false),
@@ -2566,12 +3274,30 @@ async function init() {
     getSetting('eqGains', [0, 0, 0, 0, 0]),
     getSetting('lastTrackId', null),
     getSetting('lastPosition', 0),
-    getSetting('lastQueueIds', [])
+    getSetting('lastQueueIds', []),
+    getSetting('saveMode', isIOSDevice() ? 'files-share' : 'browser-downloads'),
+    getSetting('saveFolderHandle', null),
+    getSetting('saveFolderLabel', 'AuraMusic'),
+    getSetting('saveFilenamePattern', 'artist-title'),
+    getSetting('sessionOnlyImport', false),
+    getSetting('dlApiUrl', ''),
+    getSetting('dlApiToken', ''),
+    getSetting('dlFormat', 'mp3'),
+    getSetting('dlHistory', [])
   ]);
 
   applyTheme(savedTheme);
   state.shuffle = Boolean(savedShuffle);
   state.repeat = ['off', 'all', 'one'].includes(savedRepeat) ? savedRepeat : 'off';
+  state.saveMode = savedSaveMode || (isIOSDevice() ? 'files-share' : 'browser-downloads');
+  state.saveFolderHandle = savedFolderHandle || null;
+  state.saveFolderLabel = savedFolderLabel || 'AuraMusic';
+  state.saveFilenamePattern = savedFilenamePattern || 'artist-title';
+  state.sessionOnlyImport = Boolean(savedSessionOnly);
+  state.dlApiUrl = savedDlApiUrl || '';
+  state.dlApiToken = savedDlApiToken || '';
+  state.dlFormat = DL_FORMAT_META[savedDlFormat] ? savedDlFormat : 'mp3';
+  state.dlHistory = Array.isArray(savedDlHistory) ? savedDlHistory : [];
   engine.setPlaybackRate(savedRate || 1);
   engine.setVolume(typeof savedVol === 'number' ? savedVol : 1);
 
@@ -2590,6 +3316,8 @@ async function init() {
   syncSleepTimerUI();
   updateTransportButtons();
   syncVolumeUI();
+  syncSavePathUI();
+  syncDlFormatUI();
 
   await loadLibraryData();
 

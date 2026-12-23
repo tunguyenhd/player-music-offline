@@ -260,7 +260,101 @@
         <ul id="detail-track-list" class="track-list" role="list"></ul>
       </section>
 
-      <!-- VIEW 4: SETTINGS -->
+      <!-- VIEW 4: DOWNLOAD FROM LINK -->
+      <section id="view-download" class="view-panel" data-view="download" hidden>
+        <div id="dl-api-banner" class="install-banner dl-config-banner" hidden>
+          <div class="install-banner-content">
+            <div>
+              <p class="install-banner-title">Chưa cấu hình URL Backend / Worker</p>
+              <p class="install-banner-sub">Thiết lập đường dẫn API trong Cài đặt để tải trực tiếp từ link YouTube, hoặc dùng nút tải mẫu để thử lưu về Tệp ngay.</p>
+            </div>
+          </div>
+          <div class="install-banner-actions">
+            <button type="button" id="btn-dl-goto-settings" class="btn btn--accent btn--sm">Cấu hình</button>
+          </div>
+        </div>
+
+        <div class="dl-card">
+          <form id="dl-form" class="dl-form">
+            <div class="form-field">
+              <label for="dl-url-input">Dán link video nhạc (YouTube, URL âm thanh...)</label>
+              <div class="dl-input-row">
+                <input id="dl-url-input" type="url" placeholder="https://www.youtube.com/watch?v=..." autocomplete="off" spellcheck="false" required>
+                <button type="button" id="btn-dl-paste" class="btn btn--surface btn--sm">Dán</button>
+                <button type="button" id="btn-dl-clear" class="icon-btn icon-btn--sm" aria-label="Xóa link" hidden>
+                  <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="form-field">
+              <label for="dl-format-select">Định dạng (Format)</label>
+              <select id="dl-format-select" class="sort-select sort-select--full">
+                <optgroup label="Audio">
+                  <option value="mp3">MP3</option>
+                  <option value="m4a">M4A</option>
+                  <option value="webm">WEBM</option>
+                  <option value="aac">AAC</option>
+                  <option value="flac">FLAC</option>
+                  <option value="opus">OPUS</option>
+                  <option value="ogg">OGG</option>
+                  <option value="wav">WAV</option>
+                </optgroup>
+                <optgroup label="Video">
+                  <option value="360">MP4 (360p)</option>
+                  <option value="480">MP4 (480p)</option>
+                  <option value="720">MP4 (720p)</option>
+                  <option value="1080">MP4 (1080p)</option>
+                </optgroup>
+              </select>
+              <span id="dl-format-hint" class="setting-desc">MP3 320kbps — Tương thích mọi thiết bị</span>
+            </div>
+
+            <div class="dl-dest-strip">
+              <div class="dl-dest-info">
+                <span class="dl-dest-label">Đường dẫn lưu:</span>
+                <span id="dl-dest-text" class="dl-dest-value">Tệp (iPhone) • AuraMusic</span>
+              </div>
+              <button type="button" id="btn-dl-change-dest" class="chip-btn chip-btn--subtle">Đổi</button>
+            </div>
+
+            <div class="dl-submit-row">
+              <button type="submit" id="btn-start-download" class="btn btn--accent btn--lg btn--flex">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3v12"/>
+                  <path d="M7 11l5 5 5-5"/>
+                  <path d="M5 19h14"/>
+                </svg>
+                <span>Tải về Tệp</span>
+              </button>
+              <button type="button" id="btn-dl-demo-file" class="btn btn--surface btn--lg" title="Tải tệp nhạc mẫu về Tệp để kiểm tra đường dẫn lưu">
+                Thử lưu tệp
+              </button>
+            </div>
+          </form>
+
+          <!-- Live Download Status / Progress -->
+          <div id="dl-status-box" class="dl-status-box" hidden role="status" aria-live="polite">
+            <div class="import-progress-row">
+              <span id="dl-status-text">Đang kết nối...</span>
+              <span id="dl-status-pct">0%</span>
+            </div>
+            <progress id="dl-progress-bar" max="100" value="0"></progress>
+            <div id="dl-ready-actions" class="dl-ready-actions" hidden>
+              <button type="button" id="btn-dl-save-now" class="btn btn--accent btn--sm btn--flex">Lưu vào Tệp</button>
+              <button type="button" id="btn-dl-play-temp" class="btn btn--surface btn--sm">Phát thử</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-header-row">
+          <h2 class="section-heading">Lịch sử tải về Tệp</h2>
+          <button type="button" id="btn-clear-dl-history" class="chip-btn chip-btn--subtle" hidden>Xóa lịch sử</button>
+        </div>
+        <ul id="dl-history-list" class="group-list" role="list"></ul>
+      </section>
+
+      <!-- VIEW 5: SETTINGS -->
       <section id="view-settings" class="view-panel" data-view="settings" hidden>
         <div class="settings-group">
           <h2 class="section-heading">Ứng dụng trên iPhone (PWA)</h2>
@@ -317,6 +411,69 @@
         </div>
 
         <div class="settings-group">
+          <h2 class="section-heading">Đường dẫn lưu &amp; Tải nhạc</h2>
+          <div class="settings-card">
+            <div class="setting-row setting-row--stack">
+              <div>
+                <p class="setting-title">Nơi lưu tệp khi tải xuống</p>
+                <p id="save-path-summary" class="setting-desc">Lưu vào ứng dụng Tệp (iPhone Share Sheet / Tải về) — không lưu vào DB</p>
+              </div>
+              <div class="segmented" role="radiogroup" aria-label="Chọn cách lưu tệp tải xuống">
+                <button type="button" class="segmented-btn is-active" data-save-mode="files-share">Tệp (iPhone)</button>
+                <button type="button" class="segmented-btn" data-save-mode="browser-downloads">Tải về</button>
+                <button type="button" class="segmented-btn" data-save-mode="custom-folder">Thư mục</button>
+              </div>
+            </div>
+
+            <div class="setting-row" id="row-pick-directory">
+              <div>
+                <p class="setting-title">Thư mục lưu đã chọn</p>
+                <p id="chosen-folder-text" class="setting-desc">Chưa chọn thư mục cụ thể</p>
+              </div>
+              <button type="button" id="btn-pick-folder" class="btn btn--surface btn--sm">Chọn đường dẫn</button>
+            </div>
+
+            <div class="setting-row setting-row--stack">
+              <div class="form-field">
+                <label for="save-folder-label">Tên thư mục gợi ý / đường dẫn trên iPhone (Tệp)</label>
+                <input id="save-folder-label" type="text" placeholder="Ví dụ: iCloud Drive / AuraMusic" maxlength="80">
+              </div>
+              <div class="form-field">
+                <label for="save-filename-pattern">Định dạng tên tệp tải về</label>
+                <select id="save-filename-pattern" class="sort-select sort-select--full">
+                  <option value="artist-title">Nghệ sĩ - Tên bài hát</option>
+                  <option value="title">Chỉ tên bài hát</option>
+                  <option value="original">Giữ nguyên tên từ nguồn</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <label for="session-only-toggle" class="setting-label-wrap">
+                <span class="setting-title">Chỉ phát từ Tệp (không lưu vào DB)</span>
+                <span class="setting-desc">Khi chọn tệp nhạc từ máy sẽ phát trực tiếp trong RAM (0 MB vào IndexedDB). Tắt đi nếu muốn lưu offline sẵn trong app.</span>
+              </label>
+              <input id="session-only-toggle" type="checkbox" switch class="ios-switch">
+            </div>
+
+            <div class="setting-row setting-row--stack">
+              <div class="form-field">
+                <label for="dl-api-url">URL Backend / Cloudflare Worker (cho tab Tải nhạc)</label>
+                <input id="dl-api-url" type="url" placeholder="https://your-worker.workers.dev/api/download" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="form-field">
+                <label for="dl-api-token">Mã bảo vệ API Key / PIN (tùy chọn)</label>
+                <input id="dl-api-token" type="password" placeholder="Để trống nếu không yêu cầu" autocomplete="off">
+              </div>
+              <div class="sheet-footer--row">
+                <button type="button" id="btn-save-dl-config" class="btn btn--accent btn--sm btn--flex">Lưu cấu hình</button>
+                <button type="button" id="btn-test-dl-config" class="btn btn--surface btn--sm">Kiểm tra</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-group">
           <h2 class="section-heading">Nhập nhạc &amp; Bộ nhớ Offline</h2>
           <div class="settings-card">
             <div class="setting-row">
@@ -363,7 +520,7 @@
           <div class="settings-card">
             <div class="setting-row">
               <div>
-                <p class="setting-title">Aura Music <span id="app-version-badge" class="accent-pill">v1.8.1</span></p>
+                <p class="setting-title">Aura Music <span id="app-version-badge" class="accent-pill">v1.9.1</span></p>
                 <p id="sw-version-text" class="setting-desc">Service Worker: đang kiểm tra...</p>
               </div>
               <button type="button" id="btn-check-update" class="btn btn--surface btn--sm">Cập nhật</button>
@@ -435,6 +592,14 @@
           <path d="M20.5 17V10"/>
         </svg>
         <span>Playlist</span>
+      </button>
+      <button type="button" class="tab-item" data-nav="download">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3v12"/>
+          <path d="M7 11l5 5 5-5"/>
+          <path d="M5 19h14"/>
+        </svg>
+        <span>Tải nhạc</span>
       </button>
       <button type="button" class="tab-item" data-nav="settings">
         <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -736,6 +901,7 @@
       <button type="button" class="action-menu-item" data-track-action="add-queue">Thêm vào cuối hàng chờ</button>
       <button type="button" class="action-menu-item" data-track-action="add-playlist">Thêm vào Playlist...</button>
       <button type="button" class="action-menu-item" data-track-action="toggle-fav" id="btn-menu-fav">Đánh dấu Yêu thích</button>
+      <button type="button" class="action-menu-item" data-track-action="save-file">Lưu tệp về máy (Tệp / Files)</button>
       <button type="button" class="action-menu-item" data-track-action="edit-meta">Chỉnh sửa thông tin &amp; Lời bài hát</button>
       <button type="button" class="action-menu-item" data-track-action="import-lrc">Nhập tệp lời bài hát (.LRC)</button>
       <button type="button" class="action-menu-item action-menu-item--danger" data-track-action="delete">Xóa bài hát khỏi máy</button>
