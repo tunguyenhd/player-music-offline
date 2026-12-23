@@ -23,13 +23,10 @@ export class AudioEngine extends EventTarget {
   constructor(audioElement) {
     super();
     this.audio = audioElement;
-    this.audio.preload = 'auto';
-    this.audio.playsInline = true;
-    this.audio.setAttribute('playsinline', '');
-    this.audio.setAttribute('webkit-playsinline', '');
-
     this.currentObjectUrl = null;
+    this.currentSourceUrl = null;
     this.currentTrack = null;
+    this._setupAudioElement(this.audio);
 
     // Web Audio API (lazily connected when user activates EQ / Visualizer)
     this.audioCtx = null;
@@ -63,15 +60,41 @@ export class AudioEngine extends EventTarget {
     this.loopA = null;
     this.loopB = null;
 
-    this._bindAudioEvents();
+    this._setPlaybackAudioSession();
+    this._bindAudioEvents(this.audio);
     this._bindMediaSession();
 
     // Auto-resume AudioContext when returning to foreground on iPhone
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && this.audioCtx && this.audioCtx.state === 'suspended' && !this.audio.paused) {
+      if (this.audioCtx && this.audioCtx.state === 'suspended' && !this.audio.paused) {
         this.audioCtx.resume().catch(() => {});
       }
+      if (!document.hidden && this.currentTrack) {
+        this._setPlaybackAudioSession();
+        this._updateMediaSessionPlaybackState();
+      }
     });
+  }
+
+  _setupAudioElement(el) {
+    el.preload = 'auto';
+    el.playsInline = true;
+    el.setAttribute('playsinline', '');
+    el.setAttribute('webkit-playsinline', '');
+    el.setAttribute('x-webkit-airplay', 'allow');
+  }
+
+  // Tell iOS 16.4+ WebKit to treat this PWA as a dedicated background music player
+  _setPlaybackAudioSession() {
+    if ('audioSession' in navigator) {
+      try {
+        if (navigator.audioSession.type !== 'playback') {
+          navigator.audioSession.type = 'playback';
+        }
+      } catch {
+        // Ignore on unsupported engines
+      }
+    }
   }
 
   _emit(name, detail = {}) {
@@ -107,6 +130,7 @@ export class AudioEngine extends EventTarget {
    * starting a track after an IndexedDB read would otherwise be blocked.
    */
   unlock() {
+    this._setPlaybackAudioSession();
     if (this.activated) return;
     this.activated = true;
     const token = this._loadToken;
@@ -152,9 +176,10 @@ export class AudioEngine extends EventTarget {
     return AudioEngine._silent;
   }
 
-  _bindAudioEvents() {
-    this.audio.addEventListener('play', () => {
-      if (this._unlocking) return;
+  _bindAudioEvents(el) {
+    el.addEventListener('play', () => {
+      if (el !== this.audio || this._unlocking) return;
+      this._setPlaybackAudioSession();
       if (this.audioCtx && this.audioCtx.state === 'suspended') {
         this.audioCtx.resume().catch(() => {});
       }
@@ -164,22 +189,23 @@ export class AudioEngine extends EventTarget {
       this._emit('play');
     });
 
-    this.audio.addEventListener('playing', () => {
-      if (this._unlocking) return;
+    el.addEventListener('playing', () => {
+      if (el !== this.audio || this._unlocking) return;
       // Re-bind on 'playing' so iOS Safari Lock Screen binds previoustrack/nexttrack after media activates
+      this._setPlaybackAudioSession();
       this._bindMediaSession();
       this._updateMediaSessionMetadata(this.currentTrack);
       this._updateMediaSessionPlaybackState();
     });
 
-    this.audio.addEventListener('pause', () => {
-      if (this._unlocking) return;
+    el.addEventListener('pause', () => {
+      if (el !== this.audio || this._unlocking) return;
       this._updateMediaSessionPlaybackState();
       this._emit('pause');
     });
 
-    this.audio.addEventListener('timeupdate', () => {
-      if (this._unlocking) return;
+    el.addEventListener('timeupdate', () => {
+      if (el !== this.audio || this._unlocking) return;
       const t = this.audio.currentTime;
       // Handle A-B loop
       if (this.loopA !== null && this.loopB !== null && this.loopB > this.loopA + 0.3) {
@@ -193,19 +219,20 @@ export class AudioEngine extends EventTarget {
       });
     });
 
-    this.audio.addEventListener('loadedmetadata', () => {
-      if (this._unlocking) return;
+    el.addEventListener('loadedmetadata', () => {
+      if (el !== this.audio || this._unlocking) return;
       this._bindMediaSession();
       this._updatePositionState();
       this._emit('loadedmetadata', { duration: this.duration });
     });
 
-    this.audio.addEventListener('durationchange', () => {
+    el.addEventListener('durationchange', () => {
+      if (el !== this.audio) return;
       this._updatePositionState();
     });
 
-    this.audio.addEventListener('ended', () => {
-      if (this._unlocking || !this.currentTrack) return;
+    el.addEventListener('ended', () => {
+      if (el !== this.audio || this._unlocking || !this.currentTrack) return;
       if (this.sleepTimerMode === 'end-of-track') {
         this.clearSleepTimer();
         this.pause();
@@ -215,8 +242,8 @@ export class AudioEngine extends EventTarget {
       this._emit('ended');
     });
 
-    this.audio.addEventListener('error', () => {
-      if (this._unlocking || !this.currentObjectUrl) return;
+    el.addEventListener('error', () => {
+      if (el !== this.audio || this._unlocking || !this.currentSourceUrl) return;
       this._emit('error', { error: this.audio.error });
     });
   }
@@ -320,44 +347,60 @@ export class AudioEngine extends EventTarget {
     }
   }
 
-  async loadTrack(track, blob, { autoPlay = true, startAt = 0, artworkUrl = null } = {}) {
+  // Synchronous source loader: zero await between ended/tap and audio.play() (crucial for iOS background continuity!)
+  loadTrackUrl(track, url, { autoPlay = true, startAt = 0, artworkUrl = null, isBlob = false } = {}) {
     this._loadToken++;
     this._unlocking = false;
+    this._setPlaybackAudioSession();
     this.audio.muted = false;
-    if (this.currentObjectUrl) {
-      URL.revokeObjectURL(this.currentObjectUrl);
-      this.currentObjectUrl = null;
-    }
+
+    const prevBlobUrl = this.currentObjectUrl;
+    this.currentObjectUrl = isBlob ? url : null;
+    this.currentSourceUrl = url;
 
     this.currentTrack = track;
     this.artworkUrl = artworkUrl;
     this.clearABLoop();
-    this.currentObjectUrl = URL.createObjectURL(blob);
-    this.audio.src = this.currentObjectUrl;
+
+    this.audio.src = url;
     this.audio.playbackRate = this.playbackRate;
     this._applyVolume(this.baseVolume);
-    this.audio.load();
 
+    if (prevBlobUrl && prevBlobUrl !== url) {
+      // Delay revoking previous blob slightly so iOS finishes releasing its old media buffer
+      setTimeout(() => URL.revokeObjectURL(prevBlobUrl), 1500);
+    }
+
+    this._bindMediaSession();
     this._updateMediaSessionMetadata(track);
 
     if (startAt > 0) {
+      const targetEl = this.audio;
       const setStart = () => {
-        if (Number.isFinite(this.audio.duration) && startAt < this.audio.duration) {
-          this.audio.currentTime = startAt;
+        if (targetEl === this.audio && Number.isFinite(targetEl.duration) && startAt < targetEl.duration) {
+          targetEl.currentTime = startAt;
         }
-        this.audio.removeEventListener('loadedmetadata', setStart);
+        targetEl.removeEventListener('loadedmetadata', setStart);
       };
-      this.audio.addEventListener('loadedmetadata', setStart);
+      targetEl.addEventListener('loadedmetadata', setStart);
     }
 
     if (autoPlay) {
-      await this.play();
+      return this.play();
     }
+    this.audio.load();
+    return Promise.resolve(false);
+  }
+
+  async loadTrack(track, blob, { autoPlay = true, startAt = 0, artworkUrl = null } = {}) {
+    const objectUrl = URL.createObjectURL(blob);
+    return this.loadTrackUrl(track, objectUrl, { autoPlay, startAt, artworkUrl, isBlob: true });
   }
 
   async play() {
-    if (!this.audio.src || !this.currentObjectUrl) return false;
-    // Call play() first (synchronously within the gesture); resume the AudioContext in parallel
+    if (!this.audio.src || !this.currentSourceUrl) return false;
+    this._setPlaybackAudioSession();
+    // Call play() first (synchronously within the gesture/ended tick); resume AudioContext in parallel
     const playPromise = this.audio.play();
     if (this.audioCtx && this.audioCtx.state === 'suspended') {
       this.audioCtx.resume().catch(() => {});
@@ -460,6 +503,60 @@ export class AudioEngine extends EventTarget {
     } catch {
       return false;
     }
+  }
+
+  // Truly detach Web Audio API by replacing <audio> with a clean native element
+  // (restores rock-solid iOS background & lock-screen playback immediately without page reload!)
+  disableDSP() {
+    if (!this.dspActive) return true;
+    const wasPlaying = this.isPlaying;
+    const savedTime = this.currentTime;
+    const savedSrc = this.currentSourceUrl;
+
+    try {
+      this.audio.pause();
+    } catch {}
+
+    if (this.audioCtx) {
+      this.audioCtx.close().catch(() => {});
+    }
+    this.audioCtx = null;
+    this.sourceNode = null;
+    this.filters = [];
+    this.analyser = null;
+    this.gainNode = null;
+    this.freqData = null;
+    this.dspActive = false;
+
+    const fresh = document.createElement('audio');
+    fresh.id = this.audio.id || 'audio-player';
+    this._setupAudioElement(fresh);
+    if (this.audio.parentNode) {
+      this.audio.parentNode.replaceChild(fresh, this.audio);
+    }
+    this.audio = fresh;
+    this._bindAudioEvents(this.audio);
+
+    if (savedSrc) {
+      this.audio.src = savedSrc;
+      this.audio.playbackRate = this.playbackRate;
+      this._applyVolume(this.baseVolume);
+      const restorePos = () => {
+        if (savedTime > 0 && Number.isFinite(this.audio.duration) && savedTime < this.audio.duration) {
+          this.audio.currentTime = savedTime;
+        }
+        this.audio.removeEventListener('loadedmetadata', restorePos);
+      };
+      this.audio.addEventListener('loadedmetadata', restorePos);
+      if (wasPlaying) {
+        this.play();
+      } else {
+        this.audio.load();
+      }
+    }
+
+    this._emit('dspchange', { active: false });
+    return true;
   }
 
   setEqBand(index, gainDb, engageDsp = true) {

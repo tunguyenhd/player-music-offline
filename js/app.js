@@ -27,6 +27,8 @@ import {
 import { AudioEngine, EQ_BANDS, EQ_PRESETS } from './audio-engine.js';
 // sample-generator.js is loaded lazily (only when the user asks for demo tracks)
 
+const APP_VERSION = '1.8.0';
+
 // Safe ID generator (works on both HTTPS and HTTP LAN IPs on iOS Safari)
 function makeId(prefix = 'trk') {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -83,7 +85,9 @@ const state = {
   vizCache: null,
   toastTimer: null,
   searchTimer: null,
-  coverCache: new Map() // trackId -> full-size cover dataURL (small LRU)
+  coverCache: new Map(), // trackId -> full-size cover dataURL (small LRU)
+  preloadedNext: null, // { id, objectUrl, coverUrl } fallback when SW controller isn't active yet
+  swAudioReady: false // confirmed via PING_AUDIO_STREAM handshake with SW v8+
 };
 
 const engine = new AudioEngine($('#audio-player'));
@@ -266,12 +270,11 @@ function initIOSViewportAndFeatures() {
   const syncViewport = () => {
     const standalone = isStandaloneMode();
     document.documentElement.classList.toggle('is-standalone', standalone);
-    if (standalone) {
-      document.documentElement.style.removeProperty('--app-height');
-      return;
-    }
-    // In regular iOS Safari tabs, match visualViewport.height so bottom nav stays flush above Safari's toolbar
-    const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+    // Use visualViewport in Safari tabs (tracks dynamic URL bar & keyboard),
+    // and exact window.innerHeight in standalone mode (avoids 44px push-off under black status bar!)
+    const h = (!standalone && window.visualViewport)
+      ? window.visualViewport.height
+      : window.innerHeight;
     if (h > 0) {
       document.documentElement.style.setProperty('--app-height', `${Math.round(h)}px`);
     }
@@ -285,6 +288,49 @@ function initIOSViewportAndFeatures() {
   }
 }
 
+function updateVersionUI(swVersion = null) {
+  const badge = $('#app-version-badge');
+  if (badge) badge.textContent = `v${APP_VERSION}`;
+  const swEl = $('#sw-version-text');
+  if (!swEl) return;
+  if (!('serviceWorker' in navigator)) {
+    swEl.textContent = 'Trình duyệt không hỗ trợ Service Worker';
+    return;
+  }
+  if (swVersion) {
+    swEl.textContent = `Service Worker: ${swVersion} • Stream nền HTTP 206 sẵn sàng`;
+  } else if (navigator.serviceWorker.controller) {
+    swEl.textContent = 'Service Worker: phiên bản cũ (nhấn Cập nhật để đồng bộ)';
+  } else {
+    swEl.textContent = 'Service Worker: chưa kích hoạt (cần HTTPS hoặc tải lại)';
+  }
+}
+
+function probeSwAudioSupport() {
+  const ctrl = navigator.serviceWorker?.controller;
+  if (!ctrl) {
+    state.swAudioReady = false;
+    updateVersionUI(null);
+    return;
+  }
+  try {
+    const channel = new MessageChannel();
+    const timer = setTimeout(() => {
+      state.swAudioReady = false;
+      updateVersionUI(null);
+    }, 600);
+    channel.port1.onmessage = (e) => {
+      clearTimeout(timer);
+      state.swAudioReady = Boolean(e.data?.ok);
+      updateVersionUI(e.data?.version || null);
+    };
+    ctrl.postMessage({ type: 'PING_AUDIO_STREAM' }, [channel.port2]);
+  } catch {
+    state.swAudioReady = false;
+    updateVersionUI(null);
+  }
+}
+
 function initPWA() {
   initIOSViewportAndFeatures();
   if ('serviceWorker' in navigator) {
@@ -293,6 +339,8 @@ function initPWA() {
       .catch(() => {
         // Service worker requires HTTPS or localhost; silently ignore on HTTP LAN IPs
       });
+    navigator.serviceWorker.addEventListener('controllerchange', probeSwAudioSupport);
+    probeSwAudioSupport();
   }
 
   const standalone = isStandaloneMode();
@@ -548,6 +596,54 @@ async function startQueue(trackIds, startIndex = 0, sourceLabel = 'Thư viện',
   await playAtQueueIndex(state.queueIndex, { autoPlay, startAt });
 }
 
+function canUseSwAudio() {
+  return state.swAudioReady && Boolean(navigator.serviceWorker && navigator.serviceWorker.controller);
+}
+
+function getSwAudioUrl(trackId) {
+  return `./offline-audio/${encodeURIComponent(trackId)}`;
+}
+
+function evictSwAudioCache(trackId = null) {
+  if (navigator.serviceWorker?.controller) {
+    navigator.serviceWorker.controller.postMessage({ type: 'EVICT_AUDIO_CACHE', trackId });
+  }
+}
+
+function clearPreloadedNext() {
+  if (state.preloadedNext?.objectUrl && state.preloadedNext.objectUrl !== engine.currentObjectUrl) {
+    URL.revokeObjectURL(state.preloadedNext.objectUrl);
+  }
+  state.preloadedNext = null;
+}
+
+// Preload the next track's cover (and blob URL if SW isn't controlling yet) while foregrounded
+// so background track transitions fire synchronously with zero IndexedDB latency on iOS.
+async function preloadNextTrack() {
+  if (state.queue.length < 2 || state.queueIndex < 0) return;
+  const nextIdx = (state.queueIndex + 1) % state.queue.length;
+  const nextId = state.queue[nextIdx];
+  if (!nextId || nextId === state.queue[state.queueIndex]) return;
+  const nextTrackObj = state.trackMap.get(nextId);
+  if (!nextTrackObj) return;
+
+  // Warm cover cache
+  const coverUrl = await getFullCoverUrl(nextTrackObj);
+  if (canUseSwAudio()) return; // SW streams ./offline-audio/<id> directly with HTTP 206 Range support
+
+  if (state.preloadedNext?.id === nextId) return;
+  clearPreloadedNext();
+  const blob = await getTrackAudioBlob(nextId).catch(() => null);
+  if (!blob) return;
+  // Make sure queue didn't move away while reading
+  if (state.queue[(state.queueIndex + 1) % state.queue.length] !== nextId) return;
+  state.preloadedNext = {
+    id: nextId,
+    objectUrl: URL.createObjectURL(blob),
+    coverUrl
+  };
+}
+
 async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
   if (autoPlay) engine.unlock();
   if (index < 0 || index >= state.queue.length) return;
@@ -555,17 +651,29 @@ async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
   const track = getCurrentTrack();
   if (!track) return;
 
-  // Fetch audio + full-size cover in parallel
-  const [blob, coverUrl] = await Promise.all([
-    getTrackAudioBlob(track.id),
-    getFullCoverUrl(track)
-  ]);
-  if (!blob) {
-    showToast('Không tìm thấy dữ liệu âm thanh của bài này');
-    return;
+  // Determine if we can start synchronously (ZERO await before audio.play() — essential for iOS background!)
+  const useSw = canUseSwAudio();
+  const preloaded = (!useSw && state.preloadedNext?.id === track.id) ? state.preloadedNext : null;
+  if (preloaded) state.preloadedNext = null;
+
+  const cachedCover = preloaded?.coverUrl || state.coverCache.get(track.id) || null;
+  let playPromise = null;
+
+  if (useSw) {
+    playPromise = engine.loadTrackUrl(track, getSwAudioUrl(track.id), {
+      autoPlay,
+      startAt,
+      artworkUrl: cachedCover,
+      isBlob: false
+    });
+  } else if (preloaded) {
+    playPromise = engine.loadTrackUrl(track, preloaded.objectUrl, {
+      autoPlay,
+      startAt,
+      artworkUrl: cachedCover,
+      isBlob: true
+    });
   }
-  // A newer request superseded this one while we were reading IndexedDB
-  if (getCurrentTrack()?.id !== track.id) return;
 
   // Update accent color dynamically
   document.documentElement.style.setProperty('--track-accent', track.accentColor || '#ff3b8d');
@@ -575,12 +683,39 @@ async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
   setSetting('lastQueueIds', state.queue.slice(0, 200)).catch(() => {});
   setSetting('lastPosition', startAt).catch(() => {});
 
-  updateNowPlayingMeta(track, coverUrl);
+  updateNowPlayingMeta(track, cachedCover ?? undefined);
   renderLyricsView(track);
   renderTrackListsHighlight();
   if ($('#queue-dialog').open) renderQueueSheet();
 
-  await engine.loadTrack(track, blob, { autoPlay, startAt, artworkUrl: coverUrl });
+  if (playPromise) {
+    // Playback already kicked off synchronously; fetch full cover in parallel if not cached yet
+    if (track.hasCover && !cachedCover) {
+      getFullCoverUrl(track).then((url) => {
+        if (url && getCurrentTrack()?.id === track.id) {
+          updateNowPlayingMeta(track, url);
+          engine.setArtwork(track, url);
+        }
+      });
+    }
+    await playPromise;
+  } else {
+    // Cold first load when SW isn't active yet: fetch audio + cover from IndexedDB
+    const [blob, coverUrl] = await Promise.all([
+      getTrackAudioBlob(track.id),
+      getFullCoverUrl(track)
+    ]);
+    if (!blob) {
+      showToast('Không tìm thấy dữ liệu âm thanh của bài này');
+      return;
+    }
+    if (getCurrentTrack()?.id !== track.id) return;
+    updateNowPlayingMeta(track, coverUrl);
+    await engine.loadTrack(track, blob, { autoPlay, startAt, artworkUrl: coverUrl });
+  }
+
+  // Preload upcoming track while still active
+  preloadNextTrack().catch(() => {});
 
   if (autoPlay) {
     const updated = await updateTrackMeta(track.id, {
@@ -2100,12 +2235,16 @@ function bindEvents() {
   const handleDspToggle = (checked) => {
     if (checked) {
       const ok = engine.enableDSP();
-      if (ok) showToast('Đã bật bộ xử lý EQ & Sóng nhạc thật');
-      else showToast('Trình duyệt không hỗ trợ Web Audio DSP');
+      if (ok) {
+        showToast(isIOSDevice()
+          ? 'Đã bật EQ (trên iPhone tắt DSP để phát nền khi khóa máy ổn định nhất)'
+          : 'Đã bật bộ xử lý EQ & Sóng nhạc thật');
+      } else {
+        showToast('Trình duyệt không hỗ trợ Web Audio DSP');
+      }
     } else {
-      // Once createMediaElementSource binds the audio element, resetting gains to 0 keeps sound flat cleanly
-      engine.applyEqPreset('flat', false);
-      showToast('Đã đặt EQ về cân bằng (tải lại trang để ngắt hoàn toàn DSP)');
+      engine.disableDSP();
+      showToast('Đã ngắt hoàn toàn DSP — chế độ phát nền iPhone ổn định nhất');
     }
     syncEqualizerUI();
     syncVolumeUI();
@@ -2278,6 +2417,8 @@ function bindEvents() {
         const wasCurrent = getCurrentTrack()?.id === tid;
         await deleteTrack(tid);
         state.coverCache.delete(tid);
+        evictSwAudioCache(tid);
+        clearPreloadedNext();
         await loadLibraryData();
         if (wasCurrent) {
           engine.pause();
@@ -2396,6 +2537,17 @@ function bindEvents() {
     });
   }
 
+  $('#btn-check-update').addEventListener('click', async () => {
+    showToast('Đang kiểm tra bản cập nhật...');
+    try {
+      if ('serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (reg) await reg.update();
+      }
+    } catch {}
+    window.location.reload();
+  });
+
   $('#btn-clear-library').addEventListener('click', async () => {
     if (!state.tracks.length) {
       showToast('Thư viện hiện đang trống');
@@ -2410,6 +2562,8 @@ function bindEvents() {
       engine.pause();
       await clearAllTracks();
       state.coverCache.clear();
+      evictSwAudioCache(null);
+      clearPreloadedNext();
       state.queue = [];
       state.originalQueue = [];
       state.queueIndex = -1;
@@ -2444,7 +2598,18 @@ function bindEvents() {
     syncSleepTimerUI();
     showToast('Hẹn giờ tắt nhạc đã kích hoạt — Chúc bạn ngủ ngon!');
   });
-  engine.addEventListener('error', () => {
+  engine.addEventListener('error', async () => {
+    // Graceful fallback to IndexedDB Blob if SW offline-audio stream fails
+    const cur = getCurrentTrack();
+    if (cur && engine.currentSourceUrl && engine.currentSourceUrl.includes('/offline-audio/')) {
+      state.swAudioReady = false;
+      const blob = await getTrackAudioBlob(cur.id).catch(() => null);
+      if (blob && getCurrentTrack()?.id === cur.id) {
+        const coverUrl = await getFullCoverUrl(cur);
+        await engine.loadTrack(cur, blob, { autoPlay: true, artworkUrl: coverUrl });
+        return;
+      }
+    }
     showToast('Không thể phát định dạng tệp âm thanh này trên trình duyệt hiện tại');
   });
 

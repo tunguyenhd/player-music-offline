@@ -1917,7 +1917,7 @@ dialog::backdrop {
   font-weight: 800;
 }
 
-/* Bottom Modal Sheets (<dialog>) — explicitly pinned for Safari iOS */
+/* Bottom Modal Sheets (<dialog>) — explicitly sized for Safari iOS WebKit */
 .sheet-dialog {
   position: fixed;
   top: auto;
@@ -1927,8 +1927,9 @@ dialog::backdrop {
   margin: 0 auto;
   width: 100%;
   max-width: 540px;
-  max-height: 85vh;
-  max-height: 85dvh;
+  height: auto;
+  max-height: 82%;
+  max-height: calc(var(--app-height, 100dvh) - 64px);
   padding: 0;
   border: 1px solid var(--border);
   border-bottom: 0;
@@ -1943,7 +1944,8 @@ dialog::backdrop {
   .sheet-dialog {
     inset: 0;
     margin: auto;
-    height: fit-content;
+    height: auto;
+    max-height: 85vh;
     border-bottom: 1px solid var(--border);
     border-radius: 22px;
   }
@@ -1956,8 +1958,8 @@ dialog::backdrop {
 }
 
 .sheet-dialog--tall {
-  height: min(78vh, 660px);
-  height: min(78dvh, 660px);
+  height: 76%;
+  height: min(76dvh, calc(var(--app-height, 100dvh) - 72px), 660px);
 }
 
 .sheet-dialog--compact {
@@ -1965,7 +1967,7 @@ dialog::backdrop {
   margin: auto;
   width: calc(100% - 32px);
   max-width: 380px;
-  height: fit-content;
+  height: auto;
   border-bottom: 1px solid var(--border);
   border-radius: 22px;
 }
@@ -1998,9 +2000,15 @@ dialog::backdrop {
 }
 
 .sheet-body {
-  padding: 16px 20px calc(20px + var(--safe-bottom));
+  flex: 0 1 auto;
+  min-height: 0;
+  padding: 16px 20px calc(24px + var(--safe-bottom));
   overflow-y: auto;
-  flex: 1;
+  -webkit-overflow-scrolling: touch;
+}
+
+.sheet-dialog--tall .sheet-body {
+  flex: 1 1 auto;
 }
 
 .sheet-footer {
@@ -2414,40 +2422,42 @@ body.has-mini-player .toast {
 
 
 /* ==========================================================================
-   iPhone responsive, Standalone PWA chin-gap fix & performance refinements
+   iPhone responsive, Standalone PWA fit & performance refinements
    ========================================================================== */
 
-/* Installed iOS Home-Screen PWA (Standalone): fix WebKit 100dvh/black-translucent bottom black gap */
+/* Installed iOS Home-Screen PWA (Standalone with status-bar-style=black):
+   Use exact 100% / --app-height (window.innerHeight), NEVER 100vh/100lvh which
+   exceeds the WebView height by the 44px status bar and pushes the nav off-screen! */
 @media (display-mode: standalone), (display-mode: fullscreen) {
   html,
-  body,
+  body {
+    height: 100%;
+  }
   .app-shell,
   .np-dialog {
-    height: 100vh;
-    height: 100lvh;
+    height: 100%;
+    height: var(--app-height, 100%);
     max-height: none;
   }
 }
 
 html.is-standalone,
-html.is-standalone body,
+html.is-standalone body {
+  height: 100%;
+}
+
 html.is-standalone .app-shell,
 html.is-standalone .np-dialog {
-  height: 100vh;
-  height: 100lvh;
+  height: 100%;
+  height: var(--app-height, 100%);
   max-height: none;
 }
 
-/* Paint beneath the bottom tab bar in standalone mode as a safety net against WebKit overscroll/chin bugs */
-html.is-standalone .tab-bar::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 100%;
-  height: 80px;
-  background: var(--bg-elevated);
-  pointer-events: none;
+/* Prevent accidental pink focus ring on modal Close button when Safari auto-focuses on touch */
+@media (pointer: coarse) {
+  .sheet-close:focus {
+    outline: none;
+  }
 }
 
 /* Native-app feel: no text selection / callouts on UI chrome */
