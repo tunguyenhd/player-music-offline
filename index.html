@@ -1,0 +1,856 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#090a12">
+  <meta name="description" content="Aura Music — Trình phát nhạc PWA cho iPhone, chọn tệp nhạc trực tiếp, lưu trữ offline, Equalizer 5 băng tần, lời bài hát đồng bộ và điều khiển màn hình khóa.">
+
+  <!-- iOS Safari PWA / Add to Home Screen -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Aura Music">
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png">
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+  <link rel="manifest" href="./manifest.webmanifest">
+
+  <title>Aura Music — Nghe Nhạc Offline</title>
+  <link rel="stylesheet" href="./css/styles.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Bỏ qua đến nội dung chính</a>
+
+  <!-- Hidden Audio Engine & File Pickers -->
+  <audio id="audio-player" preload="auto" playsinline webkit-playsinline></audio>
+  <input type="file" id="file-input" class="visually-hidden" multiple accept="audio/*,.mp3,.m4a,.aac,.wav,.flac,.ogg,.opus,.webm,.mp4">
+  <input type="file" id="file-input-any" class="visually-hidden" multiple>
+  <input type="file" id="lrc-input" class="visually-hidden" accept=".lrc,.txt,text/plain">
+  <input type="file" id="cover-input" class="visually-hidden" accept="image/*">
+
+  <!-- Drag & Drop Overlay (Desktop) -->
+  <div id="drop-overlay" class="drop-overlay" hidden aria-hidden="true">
+    <div class="drop-card">
+      <svg aria-hidden="true" viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.8">
+        <path d="M9 18V5l12-2v13"/>
+        <circle cx="6" cy="18" r="3"/>
+        <circle cx="18" cy="16" r="3"/>
+      </svg>
+      <p class="drop-title">Thả tệp nhạc hoặc .lrc vào đây</p>
+      <p class="drop-sub">Hỗ trợ MP3, M4A, FLAC, WAV, OGG, AAC và tệp lời .lrc</p>
+    </div>
+  </div>
+
+  <!-- App Shell -->
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="app-header">
+      <div class="header-left">
+        <button type="button" id="btn-back-detail" class="icon-btn" aria-label="Quay lại" hidden>
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M15 18l-6-6 6-6"/>
+          </svg>
+        </button>
+        <h1 id="view-title" class="view-title" tabindex="-1">Thư viện</h1>
+      </div>
+      <div class="header-actions">
+        <button type="button" id="btn-install-header" class="chip-btn chip-btn--subtle" aria-label="Cài ra màn hình chính iPhone">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v12"/>
+            <path d="M8 7l4-4 4 4"/>
+            <path d="M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"/>
+          </svg>
+          <span>Cài App</span>
+        </button>
+        <button type="button" id="btn-add-files-header" class="chip-btn chip-btn--primary">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+            <path d="M12 5v14M5 12h14"/>
+          </svg>
+          <span>Thêm nhạc</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Scrollable Viewport -->
+    <main id="main-content" class="app-main">
+      <!-- iOS Install Banner (dismissible) -->
+      <div id="ios-install-banner" class="install-banner" hidden>
+        <div class="install-banner-content">
+          <img src="./icons/apple-touch-icon.png" alt="" class="install-banner-icon" width="42" height="42">
+          <div>
+            <p class="install-banner-title">Thêm Aura Music ra màn hình iPhone</p>
+            <p class="install-banner-sub">Mở toàn màn hình mượt như ứng dụng gốc &amp; nghe offline</p>
+          </div>
+        </div>
+        <div class="install-banner-actions">
+          <button type="button" id="btn-show-ios-guide" class="btn btn--sm btn--accent">Hướng dẫn</button>
+          <button type="button" id="btn-dismiss-banner" class="icon-btn icon-btn--sm" aria-label="Đóng gợi ý cài đặt">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+              <path d="M18 6L6 18M6 6l12 12"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Import Progress Indicator -->
+      <div id="import-progress" class="import-progress" hidden role="status" aria-live="polite">
+        <div class="import-progress-row">
+          <span id="import-progress-text">Đang nhập tệp nhạc...</span>
+          <span id="import-progress-count">0/0</span>
+        </div>
+        <progress id="import-progress-bar" max="100" value="0"></progress>
+      </div>
+
+      <!-- VIEW 1: LIBRARY -->
+      <section id="view-library" class="view-panel" data-view="library">
+        <div class="toolbar-stack">
+          <div class="search-box">
+            <svg aria-hidden="true" class="search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <circle cx="11" cy="11" r="7"/>
+              <path d="M20 20l-3.5-3.5"/>
+            </svg>
+            <label for="library-search" class="visually-hidden">Tìm kiếm bài hát, nghệ sĩ, album</label>
+            <input id="library-search" type="search" placeholder="Tìm bài hát, nghệ sĩ, album..." autocomplete="off">
+            <button type="button" id="btn-clear-search" class="icon-btn icon-btn--xs" aria-label="Xóa từ khóa tìm kiếm" hidden>
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+                <path d="M18 6L6 18M6 6l12 12"/>
+              </svg>
+            </button>
+          </div>
+
+          <div class="action-bar">
+            <button type="button" id="btn-play-all" class="btn btn--accent btn--flex">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="currentColor">
+                <path d="M8 5.14v14l11-7-11-7z"/>
+              </svg>
+              <span>Phát tất cả</span>
+            </button>
+            <button type="button" id="btn-shuffle-all" class="btn btn--surface btn--flex">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/>
+              </svg>
+              <span>Trộn bài</span>
+            </button>
+          </div>
+
+          <div class="filter-row">
+            <div class="filter-pills">
+              <button type="button" id="btn-filter-fav" class="pill-toggle" aria-pressed="false">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 21s-7-4.35-9.33-8.36C.64 9.2 2.4 5 6.2 5c2.1 0 3.7 1.15 4.8 2.7C12.1 6.15 13.7 5 15.8 5c3.8 0 5.56 4.2 3.53 7.64C19 16.65 12 21 12 21z"/>
+                </svg>
+                <span>Yêu thích</span>
+              </button>
+              <span id="library-count" class="meta-count">0 bài hát</span>
+            </div>
+            <div class="sort-wrap">
+              <label for="library-sort" class="visually-hidden">Sắp xếp bài hát</label>
+              <select id="library-sort" class="sort-select">
+                <option value="date-desc">Mới thêm</option>
+                <option value="title-asc">Tên A → Z</option>
+                <option value="artist-asc">Nghệ sĩ</option>
+                <option value="duration-desc">Thời lượng</option>
+                <option value="plays-desc">Nghe nhiều</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- Empty State -->
+        <div id="library-empty" class="empty-state" hidden>
+          <div class="empty-art">
+            <img src="./icons/icon.svg" alt="" width="76" height="76">
+          </div>
+          <h2>Thư viện của bạn đang trống</h2>
+          <p>Chọn các tệp nhạc từ ứng dụng <strong>Tệp (Files)</strong> hoặc <strong>iCloud Drive</strong> trên iPhone. Nhạc sẽ được lưu trực tiếp trong thiết bị để nghe mọi lúc ngay cả khi không có mạng.</p>
+          <div class="empty-actions">
+            <button type="button" id="btn-empty-import" class="btn btn--accent btn--lg">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                <path d="M12 5v14M5 12h14"/>
+              </svg>
+              <span>Chọn tệp nhạc từ máy</span>
+            </button>
+            <button type="button" id="btn-load-demo" class="btn btn--surface btn--lg">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9 18V5l12-2v13"/>
+                <circle cx="6" cy="18" r="3"/>
+                <circle cx="18" cy="16" r="3"/>
+              </svg>
+              <span>Thử 2 bài nhạc mẫu (Offline)</span>
+            </button>
+          </div>
+          <p class="empty-formats">Hỗ trợ MP3 • M4A • FLAC • WAV • AAC • OGG • lời bài hát .LRC</p>
+        </div>
+
+        <!-- Track List -->
+        <ul id="library-track-list" class="track-list" role="list"></ul>
+      </section>
+
+      <!-- VIEW 2: ALBUMS & ARTISTS -->
+      <section id="view-browse" class="view-panel" data-view="browse" hidden>
+        <div class="segmented" role="tablist" aria-label="Phân loại thư viện">
+          <button type="button" class="segmented-btn is-active" role="tab" aria-selected="true" data-browse-tab="albums">Album</button>
+          <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-browse-tab="artists">Nghệ sĩ</button>
+        </div>
+        <div id="browse-albums-grid" class="card-grid"></div>
+        <ul id="browse-artists-list" class="group-list" role="list" hidden></ul>
+      </section>
+
+      <!-- VIEW 3: PLAYLISTS -->
+      <section id="view-playlists" class="view-panel" data-view="playlists" hidden>
+        <h2 class="section-heading">Danh sách thông minh</h2>
+        <div class="smart-grid">
+          <button type="button" class="smart-card smart-card--fav" data-smart-playlist="favorites">
+            <span class="smart-icon" aria-hidden="true">♥</span>
+            <span class="smart-title">Yêu thích</span>
+            <span id="smart-count-fav" class="smart-sub">0 bài</span>
+          </button>
+          <button type="button" class="smart-card smart-card--recent" data-smart-playlist="recent">
+            <span class="smart-icon" aria-hidden="true">◷</span>
+            <span class="smart-title">Nghe gần đây</span>
+            <span id="smart-count-recent" class="smart-sub">0 bài</span>
+          </button>
+          <button type="button" class="smart-card smart-card--top" data-smart-playlist="most-played">
+            <span class="smart-icon" aria-hidden="true">★</span>
+            <span class="smart-title">Nghe nhiều</span>
+            <span id="smart-count-top" class="smart-sub">0 bài</span>
+          </button>
+        </div>
+
+        <div class="section-header-row">
+          <h2 class="section-heading">Playlist của bạn</h2>
+          <button type="button" id="btn-new-playlist" class="chip-btn chip-btn--subtle">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+              <path d="M12 5v14M5 12h14"/>
+            </svg>
+            <span>Tạo mới</span>
+          </button>
+        </div>
+        <ul id="custom-playlists-list" class="group-list" role="list"></ul>
+      </section>
+
+      <!-- DETAIL SUBVIEW (Album / Artist / Playlist drill-down) -->
+      <section id="view-detail" class="view-panel" data-view="detail" hidden>
+        <div class="detail-hero">
+          <div id="detail-artwork" class="detail-artwork"></div>
+          <div class="detail-meta">
+            <p id="detail-badge" class="detail-badge">ALBUM</p>
+            <h2 id="detail-heading" class="detail-heading">Tiêu đề</h2>
+            <p id="detail-subtitle" class="detail-subtitle">0 bài hát</p>
+            <div class="detail-actions">
+              <button type="button" id="btn-detail-play" class="btn btn--accent btn--sm">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>
+                <span>Phát</span>
+              </button>
+              <button type="button" id="btn-detail-shuffle" class="btn btn--surface btn--sm">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>
+                <span>Trộn</span>
+              </button>
+              <button type="button" id="btn-detail-manage" class="btn btn--surface btn--sm" hidden>Quản lý</button>
+            </div>
+          </div>
+        </div>
+        <ul id="detail-track-list" class="track-list" role="list"></ul>
+      </section>
+
+      <!-- VIEW 4: SETTINGS -->
+      <section id="view-settings" class="view-panel" data-view="settings" hidden>
+        <div class="settings-group">
+          <h2 class="section-heading">Ứng dụng trên iPhone (PWA)</h2>
+          <div class="settings-card">
+            <div class="setting-row">
+              <div>
+                <p class="setting-title">Chế độ chạy hiện tại</p>
+                <p id="pwa-status-text" class="setting-desc">Đang mở trên trình duyệt</p>
+              </div>
+              <button type="button" id="btn-settings-install" class="btn btn--accent btn--sm">Thêm ra MH chính</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <h2 class="section-heading">Âm thanh &amp; Equalizer</h2>
+          <div class="settings-card">
+            <div class="setting-row">
+              <label for="dsp-toggle-settings" class="setting-label-wrap">
+                <span class="setting-title">Bộ xử lý DSP (EQ &amp; Sóng nhạc thật)</span>
+                <span class="setting-desc">Bật Equalizer 5 băng tần và phổ tần số FFT. Tắt mặc định để phát nền khi khóa màn hình iPhone ổn định tối đa.</span>
+              </label>
+              <input id="dsp-toggle-settings" type="checkbox" switch class="ios-switch">
+            </div>
+            <div class="setting-row">
+              <div>
+                <p class="setting-title">Equalizer 5 băng tần</p>
+                <p id="settings-eq-summary" class="setting-desc">Chế độ: Cân bằng</p>
+              </div>
+              <button type="button" id="btn-open-eq-settings" class="btn btn--surface btn--sm">Mở EQ</button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <p class="setting-title">Hẹn giờ tắt nhạc</p>
+                <p id="settings-sleep-summary" class="setting-desc">Đang tắt</p>
+              </div>
+              <button type="button" id="btn-open-sleep-settings" class="btn btn--surface btn--sm">Thiết lập</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <h2 class="section-heading">Giao diện</h2>
+          <div class="settings-card">
+            <div class="setting-row setting-row--stack">
+              <p class="setting-title">Chế độ màu</p>
+              <div class="segmented" role="radiogroup" aria-label="Chọn giao diện màu">
+                <button type="button" class="segmented-btn" data-theme-choice="dark">Tối (OLED)</button>
+                <button type="button" class="segmented-btn" data-theme-choice="light">Sáng</button>
+                <button type="button" class="segmented-btn" data-theme-choice="system">Hệ thống</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <h2 class="section-heading">Nhập nhạc &amp; Bộ nhớ Offline</h2>
+          <div class="settings-card">
+            <div class="setting-row">
+              <div>
+                <p class="setting-title">Chọn tệp nhạc thông thường</p>
+                <p class="setting-desc">MP3, M4A, AAC, WAV, FLAC, OGG</p>
+              </div>
+              <button type="button" id="btn-settings-import" class="btn btn--surface btn--sm">Chọn tệp</button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <p class="setting-title">Chọn mọi tệp (dự phòng iOS)</p>
+                <p class="setting-desc">Dùng nếu iPhone làm mờ tệp .FLAC / .OGG</p>
+              </div>
+              <button type="button" id="btn-settings-import-any" class="btn btn--surface btn--sm">Mở tất cả</button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <p class="setting-title">Thêm 2 bài nhạc mẫu (Offline)</p>
+                <p class="setting-desc">Tạo nhanh nhạc demo có sẵn lời karaoke để thử app</p>
+              </div>
+              <button type="button" id="btn-settings-demo" class="btn btn--surface btn--sm">Tạo mẫu</button>
+            </div>
+            <div class="setting-row setting-row--stack">
+              <div class="storage-header">
+                <p class="setting-title">Dung lượng đã lưu trên máy</p>
+                <span id="storage-usage-text" class="meta-count">0 MB</span>
+              </div>
+              <progress id="storage-bar" max="100" value="0" aria-label="Tỉ lệ bộ nhớ đã dùng"></progress>
+              <p id="storage-quota-text" class="setting-desc">Đang tính toán...</p>
+            </div>
+            <div class="setting-row">
+              <div>
+                <p class="setting-title">Xóa toàn bộ thư viện nhạc</p>
+                <p class="setting-desc">Giải phóng bộ nhớ trình duyệt trên thiết bị</p>
+              </div>
+              <button type="button" id="btn-clear-library" class="btn btn--danger btn--sm">Xóa hết</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Floating Mini Player -->
+    <div id="mini-player" class="mini-player" hidden>
+      <div class="mini-progress-track" aria-hidden="true">
+        <div id="mini-progress-fill" class="mini-progress-fill"></div>
+      </div>
+      <div class="mini-player-inner">
+        <button type="button" id="btn-expand-player" class="mini-track-trigger" aria-label="Mở trình phát nhạc toàn màn hình">
+          <div id="mini-cover" class="mini-cover"></div>
+          <div class="mini-info">
+            <span id="mini-title" class="mini-title">Chưa chọn bài hát</span>
+            <span id="mini-artist" class="mini-artist">Aura Music</span>
+          </div>
+        </button>
+        <div class="mini-controls">
+          <button type="button" id="btn-mini-play" class="icon-btn" aria-label="Phát hoặc tạm dừng">
+            <svg id="mini-play-icon" aria-hidden="true" viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
+              <path d="M8 5.14v14l11-7-11-7z"/>
+            </svg>
+          </button>
+          <button type="button" id="btn-mini-next" class="icon-btn" aria-label="Bài tiếp theo">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+              <path d="M5 18l8.5-6L5 6v12zm9-12v12h2V6h-2z"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom iOS-style Tab Bar -->
+    <nav class="tab-bar" aria-label="Điều hướng chính">
+      <button type="button" class="tab-item is-active" data-nav="library" aria-current="page">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M9 18V5l12-2v13"/>
+          <circle cx="6" cy="18" r="3"/>
+          <circle cx="18" cy="16" r="3"/>
+        </svg>
+        <span>Thư viện</span>
+      </button>
+      <button type="button" class="tab-item" data-nav="browse">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="3" width="7" height="7" rx="1.5"/>
+          <rect x="14" y="3" width="7" height="7" rx="1.5"/>
+          <rect x="3" y="14" width="7" height="7" rx="1.5"/>
+          <rect x="14" y="14" width="7" height="7" rx="1.5"/>
+        </svg>
+        <span>Album</span>
+      </button>
+      <button type="button" class="tab-item" data-nav="playlists">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 6h12M4 12h12M4 18h8"/>
+          <circle cx="18" cy="17" r="2.5"/>
+          <path d="M20.5 17V10"/>
+        </svg>
+        <span>Playlist</span>
+      </button>
+      <button type="button" class="tab-item" data-nav="settings">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/>
+        </svg>
+        <span>Cài đặt</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- FULL-SCREEN NOW PLAYING DIALOG -->
+  <dialog id="now-playing-dialog" class="np-dialog" aria-labelledby="np-title">
+    <div id="np-backdrop-art" class="np-backdrop-art" aria-hidden="true"></div>
+    <div class="np-container">
+      <div class="np-top-bar">
+        <button type="button" id="btn-np-close" class="icon-btn" aria-label="Thu gọn trình phát nhạc">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 9l6 6 6-6"/>
+          </svg>
+        </button>
+        <div class="np-context">
+          <span class="np-context-label">ĐANG PHÁT</span>
+          <span id="np-source-name" class="np-source-name">Thư viện</span>
+        </div>
+        <button type="button" id="btn-np-more" class="icon-btn" aria-label="Tùy chọn bài hát đang phát">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+            <circle cx="5" cy="12" r="2"/>
+            <circle cx="12" cy="12" r="2"/>
+            <circle cx="19" cy="12" r="2"/>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Center Stage Mode Switcher -->
+      <div class="np-mode-pills" role="tablist" aria-label="Chế độ hiển thị trình phát">
+        <button type="button" class="np-mode-btn is-active" role="tab" aria-selected="true" data-np-mode="artwork">Bìa đĩa</button>
+        <button type="button" class="np-mode-btn" role="tab" aria-selected="false" data-np-mode="visualizer">Sóng nhạc</button>
+        <button type="button" class="np-mode-btn" role="tab" aria-selected="false" data-np-mode="lyrics">Lời bài hát</button>
+      </div>
+
+      <!-- Center Stage -->
+      <div class="np-stage">
+        <!-- Mode 1: Artwork -->
+        <div id="np-stage-artwork" class="np-stage-panel">
+          <div id="np-art-frame" class="np-art-frame"></div>
+        </div>
+
+        <!-- Mode 2: Visualizer -->
+        <div id="np-stage-visualizer" class="np-stage-panel np-viz-panel" hidden>
+          <canvas id="visualizer-canvas" class="visualizer-canvas" width="480" height="300" aria-label="Biểu đồ sóng nhạc trực tiếp"></canvas>
+          <div id="viz-dsp-hint" class="viz-dsp-hint">
+            <span>Đang chạy chế độ sóng mô phỏng nhẹ</span>
+            <button type="button" id="btn-enable-dsp-viz" class="chip-btn chip-btn--primary">Bật phân tích âm thanh thật</button>
+          </div>
+        </div>
+
+        <!-- Mode 3: Synced Lyrics -->
+        <div id="np-stage-lyrics" class="np-stage-panel np-lyrics-panel" hidden>
+          <div id="lyrics-scroll" class="lyrics-scroll"></div>
+          <div class="lyrics-footer">
+            <button type="button" id="btn-import-lrc" class="chip-btn chip-btn--subtle">Nhập file .LRC</button>
+            <button type="button" id="btn-edit-lyrics" class="chip-btn chip-btn--subtle">Sửa lời</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Track Meta + Favorite -->
+      <div class="np-meta-row">
+        <div class="np-meta-text">
+          <h1 id="np-title" class="np-title">Chưa chọn bài hát</h1>
+          <p id="np-artist" class="np-artist">Chọn bài từ thư viện</p>
+        </div>
+        <button type="button" id="btn-np-fav" class="icon-btn np-fav-btn" aria-label="Yêu thích bài hát" aria-pressed="false">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 21s-7-4.35-9.33-8.36C.64 9.2 2.4 5 6.2 5c2.1 0 3.7 1.15 4.8 2.7C12.1 6.15 13.7 5 15.8 5c3.8 0 5.56 4.2 3.53 7.64C19 16.65 12 21 12 21z"/>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Active Status Badges (A-B Loop / Sleep / Speed) -->
+      <div id="np-badges" class="np-badges" hidden></div>
+
+      <!-- Seekbar -->
+      <div class="np-seek-area">
+        <label for="np-seek" class="visually-hidden">Thanh tua thời gian bài hát</label>
+        <input id="np-seek" type="range" class="range-slider range-slider--seek" min="0" max="100" step="0.1" value="0" aria-valuetext="0:00">
+        <div class="np-time-row">
+          <span id="np-current-time">0:00</span>
+          <button type="button" id="btn-toggle-remaining" class="time-toggle-btn" aria-label="Chuyển hiển thị thời lượng còn lại">
+            <span id="np-total-time">0:00</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Transport Controls -->
+      <div class="np-transport">
+        <button type="button" id="btn-shuffle" class="icon-btn np-sec-btn" aria-label="Phát ngẫu nhiên" aria-pressed="false">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/>
+          </svg>
+        </button>
+        <button type="button" id="btn-prev" class="icon-btn np-main-btn" aria-label="Bài trước">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="28" height="28" fill="currentColor">
+            <path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/>
+          </svg>
+        </button>
+        <button type="button" id="btn-back-15" class="icon-btn np-skip-btn" aria-label="Lùi 15 giây">
+          <span>-15</span>
+        </button>
+        <button type="button" id="btn-play-pause" class="np-play-btn" aria-label="Phát nhạc">
+          <svg id="np-play-icon" aria-hidden="true" viewBox="0 0 24 24" width="32" height="32" fill="currentColor">
+            <path d="M8 5.14v14l11-7-11-7z"/>
+          </svg>
+        </button>
+        <button type="button" id="btn-fwd-15" class="icon-btn np-skip-btn" aria-label="Tua tới 15 giây">
+          <span>+15</span>
+        </button>
+        <button type="button" id="btn-next" class="icon-btn np-main-btn" aria-label="Bài tiếp theo">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="28" height="28" fill="currentColor">
+            <path d="M6 18l8.5-6L6 6v12zm10-12v12h2V6h-2z"/>
+          </svg>
+        </button>
+        <button type="button" id="btn-repeat" class="icon-btn np-sec-btn" aria-label="Chế độ lặp lại: Tắt" aria-pressed="false">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M17 1l4 4-4 4"/>
+            <path d="M3 11V9a4 4 0 0 1 4-4h14"/>
+            <path d="M7 23l-4-4 4-4"/>
+            <path d="M21 13v2a4 4 0 0 1-4 4H3"/>
+          </svg>
+          <span id="repeat-one-badge" class="repeat-badge" hidden>1</span>
+        </button>
+      </div>
+
+      <!-- Volume Slider -->
+      <div class="np-volume-row">
+        <button type="button" id="btn-mute" class="icon-btn icon-btn--xs" aria-label="Tắt tiếng">
+          <svg id="volume-icon" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+          </svg>
+        </button>
+        <label for="np-volume" class="visually-hidden">Âm lượng</label>
+        <input id="np-volume" type="range" class="range-slider range-slider--vol" min="0" max="1" step="0.01" value="1" aria-valuetext="100%">
+        <span id="np-volume-pct" class="np-volume-pct">100%</span>
+      </div>
+
+      <!-- Bottom Utility Dock -->
+      <div class="np-dock">
+        <button type="button" id="btn-dock-eq" class="dock-btn">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4"/>
+          </svg>
+          <span>EQ</span>
+        </button>
+        <button type="button" id="btn-dock-speed" class="dock-btn">
+          <span id="dock-speed-label" class="dock-pill">1.0x</span>
+          <span>Tốc độ</span>
+        </button>
+        <button type="button" id="btn-dock-sleep" class="dock-btn">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <span id="dock-sleep-label">Hẹn giờ</span>
+        </button>
+        <button type="button" id="btn-dock-queue" class="dock-btn">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M4 6h16M4 12h16M4 18h10"/>
+          </svg>
+          <span>Hàng chờ</span>
+        </button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- EQUALIZER SHEET -->
+  <dialog id="eq-dialog" class="sheet-dialog" closedby="any" aria-labelledby="eq-dialog-title">
+    <div class="sheet-header">
+      <h1 id="eq-dialog-title">Equalizer 5 băng tần</h1>
+      <button type="button" class="icon-btn sheet-close" data-close-dialog aria-label="Đóng Equalizer">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body">
+      <div class="setting-row eq-dsp-row">
+        <label for="dsp-toggle-eq" class="setting-label-wrap">
+          <span class="setting-title">Kích hoạt bộ xử lý âm thanh</span>
+          <span class="setting-desc">Áp dụng bộ lọc 5 dải tần theo thời gian thực</span>
+        </label>
+        <input id="dsp-toggle-eq" type="checkbox" switch class="ios-switch">
+      </div>
+
+      <div id="eq-presets" class="preset-chips" role="group" aria-label="Cấu hình EQ có sẵn"></div>
+
+      <div id="eq-bands" class="eq-bands-list"></div>
+
+      <div class="sheet-footer">
+        <button type="button" id="btn-eq-reset" class="btn btn--surface btn--full">Đặt lại về 0 dB</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- SLEEP TIMER SHEET -->
+  <dialog id="sleep-dialog" class="sheet-dialog" closedby="any" aria-labelledby="sleep-dialog-title">
+    <div class="sheet-header">
+      <h1 id="sleep-dialog-title">Hẹn giờ tắt nhạc</h1>
+      <button type="button" class="icon-btn sheet-close" data-close-dialog aria-label="Đóng hẹn giờ">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body">
+      <div id="sleep-status-box" class="sleep-status-box" hidden>
+        <p id="sleep-status-text" class="sleep-status-text">Còn lại 15:00</p>
+        <button type="button" id="btn-sleep-cancel" class="btn btn--danger btn--sm">Hủy hẹn giờ</button>
+      </div>
+      <div class="sleep-grid">
+        <button type="button" class="btn btn--surface" data-sleep-min="5">5 phút</button>
+        <button type="button" class="btn btn--surface" data-sleep-min="10">10 phút</button>
+        <button type="button" class="btn btn--surface" data-sleep-min="15">15 phút</button>
+        <button type="button" class="btn btn--surface" data-sleep-min="30">30 phút</button>
+        <button type="button" class="btn btn--surface" data-sleep-min="45">45 phút</button>
+        <button type="button" class="btn btn--surface" data-sleep-min="60">60 phút</button>
+      </div>
+      <button type="button" id="btn-sleep-eot" class="btn btn--surface btn--full sleep-eot-btn">Tắt khi hết bài đang phát</button>
+      <p class="sheet-note">Âm lượng sẽ tự động nhỏ dần êm ái trong 5 giây cuối trước khi dừng.</p>
+    </div>
+  </dialog>
+
+  <!-- SPEED & A-B LOOP SHEET -->
+  <dialog id="speed-dialog" class="sheet-dialog" closedby="any" aria-labelledby="speed-dialog-title">
+    <div class="sheet-header">
+      <h1 id="speed-dialog-title">Tốc độ &amp; Lặp đoạn A–B</h1>
+      <button type="button" class="icon-btn sheet-close" data-close-dialog aria-label="Đóng tốc độ phát">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body">
+      <div class="speed-header">
+        <span class="setting-title">Tốc độ phát</span>
+        <span id="speed-value-display" class="accent-pill">1.00x</span>
+      </div>
+      <label for="speed-slider" class="visually-hidden">Chỉnh tốc độ phát từ 0.5x đến 2.0x</label>
+      <input id="speed-slider" type="range" class="range-slider" min="0.5" max="2" step="0.05" value="1">
+      <div class="preset-chips">
+        <button type="button" class="chip-btn chip-btn--subtle" data-speed="0.5">0.5x</button>
+        <button type="button" class="chip-btn chip-btn--subtle" data-speed="0.75">0.75x</button>
+        <button type="button" class="chip-btn chip-btn--subtle" data-speed="1">1.0x</button>
+        <button type="button" class="chip-btn chip-btn--subtle" data-speed="1.25">1.25x</button>
+        <button type="button" class="chip-btn chip-btn--subtle" data-speed="1.5">1.5x</button>
+        <button type="button" class="chip-btn chip-btn--subtle" data-speed="2">2.0x</button>
+      </div>
+
+      <hr class="sheet-divider">
+
+      <div class="ab-section">
+        <div class="speed-header">
+          <span class="setting-title">Lặp lại đoạn A–B</span>
+          <span id="ab-status-text" class="meta-count">Đang tắt</span>
+        </div>
+        <div class="ab-actions">
+          <button type="button" id="btn-set-a" class="btn btn--surface btn--flex">Đặt điểm A</button>
+          <button type="button" id="btn-set-b" class="btn btn--surface btn--flex">Đặt điểm B</button>
+          <button type="button" id="btn-clear-ab" class="btn btn--danger btn--sm">Tắt</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- QUEUE SHEET -->
+  <dialog id="queue-dialog" class="sheet-dialog sheet-dialog--tall" closedby="any" aria-labelledby="queue-dialog-title">
+    <div class="sheet-header">
+      <h1 id="queue-dialog-title">Danh sách phát (Hàng chờ)</h1>
+      <button type="button" class="icon-btn sheet-close" data-close-dialog aria-label="Đóng hàng chờ">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body">
+      <div id="queue-now-box" class="queue-section"></div>
+      <div class="section-header-row">
+        <h2 class="section-heading">Tiếp theo</h2>
+        <span id="queue-count" class="meta-count">0 bài</span>
+      </div>
+      <ol id="queue-list" class="queue-list"></ol>
+    </div>
+  </dialog>
+
+  <!-- TRACK OPTIONS ACTION SHEET -->
+  <dialog id="track-menu-dialog" class="sheet-dialog" closedby="any" aria-labelledby="track-menu-title">
+    <div class="sheet-header">
+      <div class="track-menu-preview">
+        <div id="track-menu-cover" class="mini-cover"></div>
+        <div class="mini-info">
+          <h1 id="track-menu-title" class="track-menu-title">Bài hát</h1>
+          <p id="track-menu-sub" class="mini-artist">Nghệ sĩ</p>
+        </div>
+      </div>
+      <button type="button" class="icon-btn sheet-close" data-close-dialog aria-label="Đóng tùy chọn">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body action-menu-list">
+      <button type="button" class="action-menu-item" data-track-action="play-next">Phát tiếp theo</button>
+      <button type="button" class="action-menu-item" data-track-action="add-queue">Thêm vào cuối hàng chờ</button>
+      <button type="button" class="action-menu-item" data-track-action="add-playlist">Thêm vào Playlist...</button>
+      <button type="button" class="action-menu-item" data-track-action="toggle-fav" id="btn-menu-fav">Đánh dấu Yêu thích</button>
+      <button type="button" class="action-menu-item" data-track-action="edit-meta">Chỉnh sửa thông tin &amp; Lời bài hát</button>
+      <button type="button" class="action-menu-item" data-track-action="import-lrc">Nhập tệp lời bài hát (.LRC)</button>
+      <button type="button" class="action-menu-item action-menu-item--danger" data-track-action="delete">Xóa bài hát khỏi máy</button>
+    </div>
+  </dialog>
+
+  <!-- PLAYLIST PICKER / CREATOR SHEET -->
+  <dialog id="playlist-dialog" class="sheet-dialog" closedby="any" aria-labelledby="playlist-dialog-title">
+    <div class="sheet-header">
+      <h1 id="playlist-dialog-title">Thêm vào Playlist</h1>
+      <button type="button" class="icon-btn sheet-close" data-close-dialog aria-label="Đóng Playlist">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body">
+      <form id="create-playlist-form" class="inline-form">
+        <label for="new-playlist-name" class="visually-hidden">Tên playlist mới</label>
+        <input id="new-playlist-name" type="text" placeholder="Nhập tên playlist mới..." required maxlength="60">
+        <button type="submit" class="btn btn--accent">Tạo</button>
+      </form>
+      <ul id="playlist-picker-list" class="group-list" role="list"></ul>
+    </div>
+  </dialog>
+
+  <!-- EDIT TRACK METADATA & LYRICS SHEET -->
+  <dialog id="edit-track-dialog" class="sheet-dialog sheet-dialog--tall" closedby="any" aria-labelledby="edit-track-title">
+    <div class="sheet-header">
+      <h1 id="edit-track-title">Chỉnh sửa thông tin</h1>
+      <button type="button" class="icon-btn sheet-close" data-close-dialog aria-label="Đóng chỉnh sửa">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <form id="edit-track-form" class="sheet-body edit-form">
+      <div class="edit-cover-row">
+        <div id="edit-cover-preview" class="edit-cover-preview"></div>
+        <div class="edit-cover-actions">
+          <button type="button" id="btn-change-cover" class="btn btn--surface btn--sm">Đổi ảnh bìa</button>
+          <button type="button" id="btn-remove-cover" class="btn btn--subtle btn--sm">Xóa ảnh bìa</button>
+        </div>
+      </div>
+
+      <div class="form-field">
+        <label for="edit-title">Tên bài hát</label>
+        <input id="edit-title" type="text" required maxlength="120">
+      </div>
+      <div class="form-field">
+        <label for="edit-artist">Nghệ sĩ</label>
+        <input id="edit-artist" type="text" maxlength="100">
+      </div>
+      <div class="form-row-2">
+        <div class="form-field">
+          <label for="edit-album">Album</label>
+          <input id="edit-album" type="text" maxlength="100">
+        </div>
+        <div class="form-field">
+          <label for="edit-year">Năm</label>
+          <input id="edit-year" type="text" inputmode="numeric" maxlength="4">
+        </div>
+      </div>
+      <div class="form-field">
+        <label for="edit-lyrics">Lời bài hát (hỗ trợ định dạng thời gian [mm:ss.xx] .LRC)</label>
+        <textarea id="edit-lyrics" rows="6" placeholder="[00:12.00] Nhập lời bài hát hoặc dán nội dung file .lrc..."></textarea>
+      </div>
+      <div class="sheet-footer sheet-footer--row">
+        <button type="button" class="btn btn--surface btn--flex" data-close-dialog>Hủy</button>
+        <button type="submit" class="btn btn--accent btn--flex">Lưu thay đổi</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- IPHONE ADD TO HOME SCREEN GUIDE SHEET -->
+  <dialog id="ios-guide-dialog" class="sheet-dialog" closedby="any" aria-labelledby="ios-guide-title">
+    <div class="sheet-header">
+      <h1 id="ios-guide-title">Cài đặt lên màn hình iPhone</h1>
+      <button type="button" class="icon-btn sheet-close" data-close-dialog aria-label="Đóng hướng dẫn">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body">
+      <div class="guide-hero">
+        <img src="./icons/apple-touch-icon.png" alt="Biểu tượng ứng dụng Aura Music" width="64" height="64" class="guide-app-icon">
+        <div>
+          <p class="setting-title">Aura Music</p>
+          <p class="setting-desc">Chạy toàn màn hình, không thanh địa chỉ Safari</p>
+        </div>
+      </div>
+
+      <ol class="guide-steps">
+        <li>
+          <span class="step-num">1</span>
+          <div>
+            <strong>Mở bằng trình duyệt Safari</strong>
+            <p>Đảm bảo bạn đang mở trang web này trong Safari trên iPhone (Chrome trên iOS chỉ hỗ trợ cài ứng dụng qua nút Chia sẻ ở thanh trên).</p>
+          </div>
+        </li>
+        <li>
+          <span class="step-num">2</span>
+          <div>
+            <strong>Nhấn biểu tượng Chia sẻ (Share)</strong>
+            <p>Chạm vào nút hình ô vuông có mũi tên hướng lên ở thanh công cụ phía dưới Safari.</p>
+          </div>
+        </li>
+        <li>
+          <span class="step-num">3</span>
+          <div>
+            <strong>Chọn "Thêm vào MH chính"</strong>
+            <p>Cuộn danh sách xuống, chọn <em>Thêm vào MH chính (Add to Home Screen)</em> rồi nhấn <strong>Thêm</strong> ở góc phải trên.</p>
+          </div>
+        </li>
+      </ol>
+
+      <div id="install-prompt-box" hidden>
+        <button type="button" id="btn-trigger-install" class="btn btn--accent btn--full">Cài đặt ứng dụng ngay</button>
+      </div>
+
+      <p class="sheet-note">Mẹo: Để nghe offline 100% sau khi đóng mạng trên iPhone, hãy host trang web này qua HTTPS miễn phí (GitHub Pages, Netlify hoặc Cloudflare Pages).</p>
+    </div>
+  </dialog>
+
+  <!-- CONFIRMATION DIALOG -->
+  <dialog id="confirm-dialog" class="sheet-dialog sheet-dialog--compact" aria-labelledby="confirm-title">
+    <div class="sheet-header">
+      <h1 id="confirm-title">Xác nhận</h1>
+    </div>
+    <div class="sheet-body">
+      <p id="confirm-message" class="confirm-message">Bạn có chắc chắn muốn thực hiện thao tác này?</p>
+      <form method="dialog" class="sheet-footer sheet-footer--row">
+        <button value="cancel" class="btn btn--surface btn--flex" autofocus>Hủy</button>
+        <button value="confirm" id="btn-confirm-ok" class="btn btn--danger btn--flex">Xóa</button>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Toast Live Region -->
+  <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
