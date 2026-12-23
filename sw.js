@@ -1,4 +1,4 @@
-﻿const CACHE_NAME = 'aura-music-shell-v4';
+﻿const CACHE_NAME = 'aura-music-shell-v7';
 const APP_SHELL = [
   './',
   './index.html',

@@ -10,7 +10,7 @@
   <!-- iOS Safari PWA / Add to Home Screen -->
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <meta name="apple-mobile-web-app-title" content="Aura Music">
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png">
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
@@ -364,6 +364,14 @@
     <div id="mini-player" class="mini-player" hidden>
       <div class="mini-progress-track" aria-hidden="true">
         <div id="mini-progress-fill" class="mini-progress-fill"></div>
+      </div>
+      <div class="mini-swipe-hint mini-swipe-hint--prev" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>
+        <span>Bài trước</span>
+      </div>
+      <div class="mini-swipe-hint mini-swipe-hint--next" aria-hidden="true">
+        <span>Bài tiếp</span>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zm10-12v12h2V6h-2z"/></svg>
       </div>
       <div class="mini-player-inner">
         <button type="button" id="btn-expand-player" class="mini-track-trigger" aria-label="Mở trình phát nhạc toàn màn hình">

@@ -88,12 +88,17 @@ const state = {
 
 const engine = new AudioEngine($('#audio-player'));
 
-// Range Slider Sync Utility (Modern Web Guidance fallback for browsers without typed attr())
+// Range Slider Sync Utility (sets --slider-progress directly so Safari 14-18 renders track fill reliably)
 function syncRangeSlider(el) {
   if (!el) return;
-  el.style.setProperty('--attr-min', el.min !== '' ? el.min : 0);
-  el.style.setProperty('--attr-max', el.max !== '' ? el.max : 100);
-  el.style.setProperty('--control-value', el.value);
+  const min = el.min !== '' ? Number(el.min) : 0;
+  const max = el.max !== '' ? Number(el.max) : 100;
+  const val = Number(el.value) || 0;
+  const pct = max > min ? Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100)) : 0;
+  el.style.setProperty('--attr-min', min);
+  el.style.setProperty('--attr-max', max);
+  el.style.setProperty('--control-value', val);
+  el.style.setProperty('--slider-progress', `${pct}%`);
 }
 
 // Toast Notification
@@ -111,7 +116,7 @@ function showToast(msg) {
 function renderCoverHTML(track, fallbackSeed = 'aura', fullUrl = null) {
   const src = fullUrl || track?.coverThumb;
   if (src) {
-    return `<img src="${src}" alt="" loading="lazy" decoding="async">`;
+    return `<img src="${src}" alt="" loading="lazy" decoding="async" draggable="false">`;
   }
   const pal = getFallbackPalette(track ? `${track.title}-${track.artist}` : fallbackSeed);
   return `<div class="cover-fallback" style="background: linear-gradient(135deg, ${pal.bg1}, ${pal.bg2});">${ICON_NOTE_SVG}</div>`;
@@ -253,7 +258,35 @@ function isIOSDevice() {
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 }
 
+function initIOSViewportAndFeatures() {
+  if (!('switch' in HTMLInputElement.prototype)) {
+    document.documentElement.classList.add('no-native-switch');
+  }
+
+  const syncViewport = () => {
+    const standalone = isStandaloneMode();
+    document.documentElement.classList.toggle('is-standalone', standalone);
+    if (standalone) {
+      document.documentElement.style.removeProperty('--app-height');
+      return;
+    }
+    // In regular iOS Safari tabs, match visualViewport.height so bottom nav stays flush above Safari's toolbar
+    const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+    if (h > 0) {
+      document.documentElement.style.setProperty('--app-height', `${Math.round(h)}px`);
+    }
+  };
+
+  syncViewport();
+  window.addEventListener('resize', syncViewport);
+  window.addEventListener('orientationchange', () => setTimeout(syncViewport, 120));
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncViewport);
+  }
+}
+
 function initPWA() {
+  initIOSViewportAndFeatures();
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js')
       .then((reg) => reg.update().catch(() => {}))
@@ -583,15 +616,15 @@ async function nextTrack(fromEnded = false) {
   await playAtQueueIndex(nextIdx, { autoPlay: true });
 }
 
-async function prevTrack() {
+async function prevTrack({ force = false } = {}) {
   if (!state.queue.length) return;
-  if (engine.currentTime > 3) {
+  if (!force && engine.currentTime > 3) {
     engine.seek(0);
     return;
   }
   let prevIdx = state.queueIndex - 1;
   if (prevIdx < 0) {
-    prevIdx = state.repeat === 'all' ? state.queue.length - 1 : 0;
+    prevIdx = state.queue.length - 1;
   }
   await playAtQueueIndex(prevIdx, { autoPlay: true });
 }
@@ -1752,7 +1785,154 @@ function bindEvents() {
 
   // Mini Player & Now Playing Sheet
   const npDialog = $('#now-playing-dialog');
-  $('#btn-expand-player').addEventListener('click', () => {
+  let miniSwipeBlockClickUntil = 0;
+
+  // Horizontal swipe-to-change-track helper (supports iOS touch + desktop drag)
+  const attachTrackSwipe = (surfaceEl, { moveEl, ignoreSelector = null, prevHint = null, nextHint = null, tilt = false, onSwipeEnd = null }) => {
+    let pointerId = null;
+    let startX = 0;
+    let startY = 0;
+    let startTime = 0;
+    let lastDx = 0;
+    let lockedAxis = null; // 'x' | 'y' | null
+
+    const clearHints = () => {
+      if (prevHint) prevHint.style.opacity = '0';
+      if (nextHint) nextHint.style.opacity = '0';
+    };
+
+    const resetTransform = (animate = true) => {
+      moveEl.classList.remove('is-swiping');
+      moveEl.style.transition = animate ? 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease' : 'none';
+      moveEl.style.transform = '';
+      moveEl.style.opacity = '';
+      clearHints();
+      if (animate) {
+        setTimeout(() => {
+          if (!lockedAxis) moveEl.style.transition = '';
+        }, 260);
+      }
+    };
+
+    const animateTrackSwitch = (dir, actionFn) => {
+      // dir: -1 (swiped left -> next), +1 (swiped right -> prev)
+      moveEl.classList.remove('is-swiping');
+      moveEl.style.transition = 'transform 0.13s ease-in, opacity 0.13s ease-in';
+      moveEl.style.transform = `translateX(${dir * 52}px)`;
+      moveEl.style.opacity = '0';
+      clearHints();
+      actionFn();
+      setTimeout(() => {
+        moveEl.style.transition = 'none';
+        moveEl.style.transform = `translateX(${-dir * 38}px)`;
+        moveEl.style.opacity = '0';
+        requestAnimationFrame(() => {
+          moveEl.style.transition = 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease-out';
+          moveEl.style.transform = '';
+          moveEl.style.opacity = '';
+          setTimeout(() => { moveEl.style.transition = ''; }, 260);
+        });
+      }, 135);
+    };
+
+    surfaceEl.addEventListener('dragstart', (e) => e.preventDefault());
+
+    surfaceEl.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (ignoreSelector && e.target.closest(ignoreSelector)) return;
+      if (state.queue.length < 1) return;
+      pointerId = e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+      startTime = Date.now();
+      lastDx = 0;
+      lockedAxis = null;
+    });
+
+    surfaceEl.addEventListener('pointermove', (e) => {
+      if (pointerId === null || e.pointerId !== pointerId) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+
+      if (!lockedAxis) {
+        if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+        if (Math.abs(dx) > Math.abs(dy) * 1.15) {
+          lockedAxis = 'x';
+          moveEl.classList.add('is-swiping');
+          moveEl.style.transition = 'none';
+          try { surfaceEl.setPointerCapture(e.pointerId); } catch {}
+        } else {
+          lockedAxis = 'y';
+          return;
+        }
+      }
+
+      if (lockedAxis !== 'x') return;
+      lastDx = dx;
+      const clamped = Math.max(-120, Math.min(120, dx));
+      const visualDx = Math.abs(dx) <= 90 ? dx : Math.sign(dx) * (90 + (Math.abs(clamped) - 90) * 0.4);
+      const progress = Math.min(1, Math.abs(dx) / 72);
+
+      moveEl.style.transform = tilt
+        ? `translateX(${visualDx}px) rotate(${visualDx * 0.035}deg)`
+        : `translateX(${visualDx}px)`;
+      moveEl.style.opacity = String(1 - progress * 0.35);
+
+      if (prevHint) prevHint.style.opacity = dx > 12 ? String(progress) : '0';
+      if (nextHint) nextHint.style.opacity = dx < -12 ? String(progress) : '0';
+    });
+
+    const finishGesture = (e, cancelled = false) => {
+      if (pointerId === null || (e && e.pointerId !== pointerId)) return;
+      const wasHorizontal = lockedAxis === 'x';
+      const dx = lastDx;
+      const dt = Math.max(1, Date.now() - startTime);
+      const velocity = Math.abs(dx) / dt;
+
+      pointerId = null;
+      lockedAxis = null;
+      lastDx = 0;
+
+      if (!wasHorizontal) return;
+      if (onSwipeEnd) onSwipeEnd();
+
+      const triggered = !cancelled && (Math.abs(dx) >= 52 || (Math.abs(dx) >= 26 && velocity > 0.32));
+      if (triggered) {
+        engine.unlock();
+        if (dx < 0) {
+          animateTrackSwitch(-1, () => nextTrack(false));
+        } else {
+          animateTrackSwitch(1, () => prevTrack({ force: true }));
+        }
+      } else {
+        resetTransform(true);
+      }
+    };
+
+    surfaceEl.addEventListener('pointerup', (e) => finishGesture(e, false));
+    surfaceEl.addEventListener('pointercancel', (e) => finishGesture(e, true));
+  };
+
+  // Swipe left/right on Mini Player pill to skip Next / Previous track
+  attachTrackSwipe($('#mini-player'), {
+    moveEl: $('#btn-expand-player'),
+    ignoreSelector: '.mini-controls',
+    prevHint: $('.mini-swipe-hint--prev'),
+    nextHint: $('.mini-swipe-hint--next'),
+    onSwipeEnd: () => { miniSwipeBlockClickUntil = Date.now() + 360; }
+  });
+
+  // Swipe left/right on full-screen Album Art to skip Next / Previous track
+  attachTrackSwipe($('#np-art-frame'), {
+    moveEl: $('#np-art-frame'),
+    tilt: true
+  });
+
+  $('#btn-expand-player').addEventListener('click', (e) => {
+    if (Date.now() < miniSwipeBlockClickUntil) {
+      e.preventDefault();
+      return;
+    }
     if (!getCurrentTrack()) return;
     npDialog.showModal();
     updateTimeUI(engine.currentTime, engine.duration);

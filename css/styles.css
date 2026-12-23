@@ -127,14 +127,22 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-html,
-body {
+html {
   margin: 0;
   padding: 0;
   height: 100%;
   background-color: var(--bg);
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--bg);
   color: var(--text);
-  overscroll-behavior-y: none;
+  overscroll-behavior: none;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -221,14 +229,23 @@ button {
   }
 }
 
-/* App Shell */
+/* App Shell — Pure Flex Column (eliminates iOS Safari & Standalone position:fixed bottom-gap bugs) */
 .app-shell {
   display: flex;
   flex-direction: column;
+  width: 100%;
+  height: 100%;
   height: 100dvh;
+  height: var(--app-height, 100dvh);
   max-width: 960px;
   margin: 0 auto;
   position: relative;
+  overflow: hidden;
+  background: var(--bg);
+  background:
+    radial-gradient(120% 55% at 15% -5%, rgba(255, 59, 141, 0.16), transparent 60%),
+    radial-gradient(90% 45% at 92% 0%, rgba(56, 189, 248, 0.12), transparent 55%),
+    var(--bg);
   background:
     radial-gradient(120% 55% at 15% -5%, color-mix(in srgb, var(--track-accent) 18%, transparent), transparent 60%),
     radial-gradient(90% 45% at 92% 0%, rgba(56, 189, 248, 0.12), transparent 55%),
@@ -282,14 +299,12 @@ button {
 
 /* Main Scrollable Area */
 .app-main {
-  flex: 1;
+  flex: 1 1 0%;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
-  padding: 14px calc(16px + var(--safe-right)) calc(var(--tab-bar-height) + var(--safe-bottom) + 28px) calc(16px + var(--safe-left));
-}
-
-body.has-mini-player .app-main {
-  padding-bottom: calc(var(--tab-bar-height) + var(--mini-height) + var(--safe-bottom) + 38px);
+  padding: 14px calc(16px + var(--safe-right)) 24px calc(16px + var(--safe-left));
 }
 
 /* Buttons & Chips */
@@ -314,6 +329,7 @@ body.has-mini-player .app-main {
 .btn--accent {
   background: linear-gradient(135deg, var(--accent), #e11d74);
   color: #fff;
+  box-shadow: 0 6px 20px rgba(255, 59, 141, 0.32);
   box-shadow: 0 6px 20px color-mix(in srgb, var(--accent) 32%, transparent);
 }
 
@@ -584,6 +600,7 @@ progress::-webkit-progress-value {
 }
 
 .pill-toggle[aria-pressed="true"] {
+  background: rgba(255, 59, 141, 0.2);
   background: color-mix(in srgb, var(--accent) 22%, transparent);
   border-color: var(--accent);
   color: var(--accent);
@@ -600,13 +617,13 @@ progress::-webkit-progress-value {
 }
 
 .sort-select {
-  min-block-size: 34px;
+  min-block-size: 36px;
   padding: 0 10px;
   border-radius: 10px;
   border: 1px solid var(--border);
-  background: var(--bg-elevated);
+  background-color: var(--bg-elevated);
   color: var(--text);
-  font-size: 0.84rem;
+  font-size: 16px;
   font-weight: 500;
 }
 
@@ -690,6 +707,7 @@ progress::-webkit-progress-value {
   border: 0;
   padding: 2px 0;
   background: transparent;
+  color: var(--text);
   text-align: left;
 }
 
@@ -844,6 +862,7 @@ progress::-webkit-progress-value {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--surface);
+  color: var(--text);
   padding: 10px;
   text-align: left;
   transition: transform 0.14s ease, background-color 0.15s ease;
@@ -918,6 +937,7 @@ progress::-webkit-progress-value {
   min-width: 0;
   border: 0;
   background: transparent;
+  color: var(--text);
   padding: 0;
   text-align: left;
 }
@@ -1136,8 +1156,15 @@ progress::-webkit-progress-value {
   justify-content: space-between;
 }
 
-/* Accessible Native Switch with clean fallback styling */
+/* Accessible Native Switch: use native iOS 17.4+ switch when supported, custom toggle otherwise */
 input[type="checkbox"].ios-switch {
+  accent-color: var(--accent);
+  margin: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+html.no-native-switch input[type="checkbox"].ios-switch {
   appearance: none;
   -webkit-appearance: none;
   width: 50px;
@@ -1146,13 +1173,10 @@ input[type="checkbox"].ios-switch {
   background: var(--surface-hover);
   border: 1px solid var(--border);
   position: relative;
-  flex-shrink: 0;
-  margin: 0;
-  cursor: pointer;
   transition: background-color 0.2s ease, border-color 0.2s ease;
 }
 
-input[type="checkbox"].ios-switch::after {
+html.no-native-switch input[type="checkbox"].ios-switch::after {
   content: "";
   position: absolute;
   top: 2px;
@@ -1165,30 +1189,52 @@ input[type="checkbox"].ios-switch::after {
   transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-input[type="checkbox"].ios-switch:checked {
+html.no-native-switch input[type="checkbox"].ios-switch:checked {
   background: var(--accent);
   border-color: var(--accent);
 }
 
-input[type="checkbox"].ios-switch:checked::after {
+html.no-native-switch input[type="checkbox"].ios-switch:checked::after {
   transform: translateX(20px);
 }
 
-/* Floating Mini Player */
+/* Floating Mini Player (Flex child inside .app-shell — never drifts or clips on iOS Safari) */
 .mini-player {
-  position: fixed;
-  left: 50%;
-  transform: translateX(-50%);
-  bottom: calc(var(--tab-bar-height) + var(--safe-bottom) + 8px);
-  width: calc(min(100%, 960px) - 20px - var(--safe-left) - var(--safe-right));
+  position: relative;
+  flex-shrink: 0;
+  margin: 6px calc(10px + var(--safe-right)) 8px calc(10px + var(--safe-left));
   border-radius: 18px;
   background: var(--surface-glass);
-  backdrop-filter: blur(26px) saturate(180%);
-  -webkit-backdrop-filter: blur(26px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
   border: 1px solid var(--border);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34);
   overflow: hidden;
+  touch-action: pan-y;
   z-index: 30;
+}
+
+.mini-swipe-hint {
+  position: absolute;
+  inset: 2.5px 14px 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--accent);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.mini-swipe-hint--prev {
+  justify-content: flex-start;
+}
+
+.mini-swipe-hint--next {
+  justify-content: flex-end;
+  padding-right: 92px;
 }
 
 .mini-progress-track {
@@ -1204,6 +1250,8 @@ input[type="checkbox"].ios-switch:checked::after {
 }
 
 .mini-player-inner {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1218,8 +1266,10 @@ input[type="checkbox"].ios-switch:checked::after {
   min-width: 0;
   border: 0;
   background: transparent;
+  color: var(--text);
   padding: 0;
   text-align: left;
+  will-change: transform, opacity;
 }
 
 .mini-cover {
@@ -1238,6 +1288,8 @@ input[type="checkbox"].ios-switch:checked::after {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  pointer-events: none;
+  -webkit-user-drag: none;
 }
 
 .mini-info {
@@ -1270,19 +1322,17 @@ input[type="checkbox"].ios-switch:checked::after {
   gap: 2px;
 }
 
-/* Bottom Tab Bar */
+/* Bottom Tab Bar (Flex child flush to bottom of .app-shell — zero black chin gap on iPhone!) */
 .tab-bar {
-  position: fixed;
-  left: 50%;
-  transform: translateX(-50%);
-  bottom: 0;
-  width: min(100%, 960px);
+  position: relative;
+  flex-shrink: 0;
+  width: 100%;
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  padding: 6px calc(8px + var(--safe-right)) calc(max(6px, var(--safe-bottom))) calc(8px + var(--safe-left));
+  padding: 6px calc(8px + var(--safe-right)) max(8px, var(--safe-bottom)) calc(8px + var(--safe-left));
   background: var(--surface-glass);
-  backdrop-filter: blur(26px) saturate(180%);
-  -webkit-backdrop-filter: blur(26px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
   border-top: 1px solid var(--border);
   z-index: 35;
 }
@@ -1322,13 +1372,16 @@ dialog::backdrop {
 
 /* Full-Screen Now Playing Modal Dialog */
 .np-dialog {
+  position: fixed;
+  inset: 0;
   margin: 0;
   padding: 0;
   border: 0;
   width: 100%;
-  max-width: 100%;
-  height: 100dvh;
-  max-height: 100dvh;
+  max-width: none;
+  height: 100%;
+  height: var(--app-height, 100dvh);
+  max-height: none;
   background: #0a0b14;
   color: #f8f9fd;
   color-scheme: dark;
@@ -1348,6 +1401,10 @@ dialog::backdrop {
 .np-backdrop-art {
   position: absolute;
   inset: -40px;
+  background:
+    radial-gradient(circle at 25% 20%, rgba(255, 59, 141, 0.45), transparent 55%),
+    radial-gradient(circle at 80% 78%, rgba(56, 189, 248, 0.32), transparent 55%),
+    #0a0b14;
   background:
     radial-gradient(circle at 25% 20%, color-mix(in srgb, var(--track-accent) 55%, transparent), transparent 55%),
     radial-gradient(circle at 80% 78%, rgba(56, 189, 248, 0.32), transparent 55%),
@@ -1459,11 +1516,11 @@ dialog::backdrop {
 }
 
 .np-art-frame {
-  width: auto;
-  height: min(68vw, 286px, 34dvh, 100%);
+  --art-size: min(68vw, 286px, 34vh);
+  width: var(--art-size);
+  height: var(--art-size);
   max-width: 100%;
-  max-height: 100%;
-  aspect-ratio: 1;
+  flex-shrink: 0;
   border-radius: 24px;
   overflow: hidden;
   display: flex;
@@ -1471,11 +1528,20 @@ dialog::backdrop {
   justify-content: center;
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
   transform: scale(0.92);
-  transition: transform 0.38s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.38s ease;
+  transition: transform 0.38s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.38s ease, opacity 0.2s ease;
+  touch-action: pan-y;
+  cursor: grab;
+  user-select: none;
+}
+
+.np-art-frame.is-swiping {
+  transition: none;
+  cursor: grabbing;
 }
 
 .np-dialog.is-playing .np-art-frame {
   transform: scale(1);
+  box-shadow: 0 30px 72px rgba(0, 0, 0, 0.65);
   box-shadow: 0 30px 72px color-mix(in srgb, var(--track-accent) 28%, rgba(0, 0, 0, 0.65));
 }
 
@@ -1483,6 +1549,8 @@ dialog::backdrop {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  pointer-events: none;
+  -webkit-user-drag: none;
 }
 
 /* Visualizer Stage */
@@ -1839,6 +1907,7 @@ dialog::backdrop {
 }
 
 .dock-btn.is-active {
+  background: rgba(255, 59, 141, 0.28);
   background: color-mix(in srgb, var(--accent) 28%, rgba(255, 255, 255, 0.08));
   color: #fff;
 }
@@ -1848,11 +1917,17 @@ dialog::backdrop {
   font-weight: 800;
 }
 
-/* Bottom Modal Sheets (<dialog>) */
+/* Bottom Modal Sheets (<dialog>) — explicitly pinned for Safari iOS */
 .sheet-dialog {
-  margin: auto auto 0;
-  width: min(100%, 540px);
-  max-width: 100%;
+  position: fixed;
+  top: auto;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  margin: 0 auto;
+  width: 100%;
+  max-width: 540px;
+  max-height: 85vh;
   max-height: 85dvh;
   padding: 0;
   border: 1px solid var(--border);
@@ -1866,7 +1941,9 @@ dialog::backdrop {
 
 @media (min-width: 640px) {
   .sheet-dialog {
+    inset: 0;
     margin: auto;
+    height: fit-content;
     border-bottom: 1px solid var(--border);
     border-radius: 22px;
   }
@@ -1879,11 +1956,18 @@ dialog::backdrop {
 }
 
 .sheet-dialog--tall {
+  height: min(78vh, 660px);
   height: min(78dvh, 660px);
 }
 
 .sheet-dialog--compact {
-  max-width: 400px;
+  inset: 0;
+  margin: auto;
+  width: calc(100% - 32px);
+  max-width: 380px;
+  height: fit-content;
+  border-bottom: 1px solid var(--border);
+  border-radius: 22px;
 }
 
 @keyframes sheetSlideUp {
@@ -1997,7 +2081,9 @@ dialog::backdrop {
   padding: 12px 14px;
   margin-bottom: 14px;
   border-radius: 14px;
+  background: rgba(255, 59, 141, 0.16);
   background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border: 1px solid rgba(255, 59, 141, 0.42);
   border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
 }
 
@@ -2029,6 +2115,7 @@ dialog::backdrop {
 .accent-pill {
   padding: 4px 11px;
   border-radius: 999px;
+  background: rgba(255, 59, 141, 0.18);
   background: color-mix(in srgb, var(--accent) 18%, transparent);
   color: var(--accent);
   font-weight: 700;
@@ -2277,7 +2364,7 @@ dialog::backdrop {
 .toast {
   position: fixed;
   left: 50%;
-  bottom: calc(var(--tab-bar-height) + var(--safe-bottom) + 18px);
+  bottom: calc(var(--tab-bar-height) + var(--safe-bottom) + 14px);
   transform: translate(-50%, 16px);
   max-width: min(92vw, 420px);
   padding: 11px 18px;
@@ -2327,25 +2414,40 @@ body.has-mini-player .toast {
 
 
 /* ==========================================================================
-   iPhone responsive & performance refinements
+   iPhone responsive, Standalone PWA chin-gap fix & performance refinements
    ========================================================================== */
 
-/* Older iOS (< 15.4) without dvh support */
-.app-shell {
-  height: 100vh;
-  height: 100dvh;
+/* Installed iOS Home-Screen PWA (Standalone): fix WebKit 100dvh/black-translucent bottom black gap */
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  html,
+  body,
+  .app-shell,
+  .np-dialog {
+    height: 100vh;
+    height: 100lvh;
+    max-height: none;
+  }
 }
 
-.np-dialog {
+html.is-standalone,
+html.is-standalone body,
+html.is-standalone .app-shell,
+html.is-standalone .np-dialog {
   height: 100vh;
-  max-height: 100vh;
-  height: 100dvh;
-  max-height: 100dvh;
+  height: 100lvh;
+  max-height: none;
 }
 
-.sheet-dialog {
-  max-height: 85vh;
-  max-height: 85dvh;
+/* Paint beneath the bottom tab bar in standalone mode as a safety net against WebKit overscroll/chin bugs */
+html.is-standalone .tab-bar::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 80px;
+  background: var(--bg-elevated);
+  pointer-events: none;
 }
 
 /* Native-app feel: no text selection / callouts on UI chrome */
@@ -2481,8 +2583,9 @@ body.kb-open .mini-player {
     gap: 2px;
   }
   .np-art-frame {
-    width: auto;
-    height: min(62vw, 29dvh, 100%);
+    --art-size: min(56vw, 200px, 28vh);
+    width: var(--art-size);
+    height: var(--art-size);
     border-radius: 20px;
   }
 }
@@ -2554,8 +2657,9 @@ body.kb-open .mini-player {
   .np-dock { grid-column: 2; grid-row: 7; }
 
   .np-art-frame {
-    width: auto;
-    height: min(34vw, 52dvh, 100%);
+    --art-size: min(32vw, 185px, 48vh);
+    width: var(--art-size);
+    height: var(--art-size);
     border-radius: 18px;
   }
   .np-play-btn {

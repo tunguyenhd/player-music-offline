@@ -158,8 +158,18 @@ export class AudioEngine extends EventTarget {
       if (this.audioCtx && this.audioCtx.state === 'suspended') {
         this.audioCtx.resume().catch(() => {});
       }
+      this._bindMediaSession();
+      this._updateMediaSessionMetadata(this.currentTrack);
       this._updateMediaSessionPlaybackState();
       this._emit('play');
+    });
+
+    this.audio.addEventListener('playing', () => {
+      if (this._unlocking) return;
+      // Re-bind on 'playing' so iOS Safari Lock Screen binds previoustrack/nexttrack after media activates
+      this._bindMediaSession();
+      this._updateMediaSessionMetadata(this.currentTrack);
+      this._updateMediaSessionPlaybackState();
     });
 
     this.audio.addEventListener('pause', () => {
@@ -185,6 +195,7 @@ export class AudioEngine extends EventTarget {
 
     this.audio.addEventListener('loadedmetadata', () => {
       if (this._unlocking) return;
+      this._bindMediaSession();
       this._updatePositionState();
       this._emit('loadedmetadata', { duration: this.duration });
     });
@@ -221,16 +232,12 @@ export class AudioEngine extends EventTarget {
       }
     };
 
+    // Important for iOS Lock Screen: DO NOT register 'seekbackward' or 'seekforward'
+    // (not even with null), otherwise WebKit shows 10s skip buttons instead of Previous/Next track!
     safeAction('play', () => this.play());
     safeAction('pause', () => this.pause());
     safeAction('previoustrack', () => this._emit('action-prev'));
     safeAction('nexttrack', () => this._emit('action-next'));
-    safeAction('seekbackward', (details) => {
-      this.seekBy(-(details?.seekOffset || 15));
-    });
-    safeAction('seekforward', (details) => {
-      this.seekBy(details?.seekOffset || 15);
-    });
     safeAction('seekto', (details) => {
       if (typeof details?.seekTime === 'number') {
         this.seek(details.seekTime);
