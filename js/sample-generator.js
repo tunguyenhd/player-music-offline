@@ -1,5 +1,5 @@
 // Local offline musical demo track synthesizer (16-bit stereo PCM WAV)
-// Allows testing all player features (seek, EQ, visualizer, karaoke lyrics, queue) without external URLs.
+// Allows testing all player features (seek, EQ, karaoke lyrics, queue) without external URLs.
 
 function encodeWavStereo(left, right, sampleRate) {
   const numSamples = left.length;
@@ -231,7 +231,7 @@ export function generateDemoTracks() {
         coverThumb: art2.thumb,
         hasCover: true,
         lyrics: [
-          '[00:00.50] Giai điệu thư giãn thử nghiệm sóng nhạc trực tiếp',
+          '[00:00.50] Giai điệu thư giãn thử nghiệm phát nhạc mượt mà',
           '[00:05.00] Bạn có thể tạo Playlist, đánh dấu Yêu thích hoặc lặp đoạn A-B',
           '[00:10.50] Chạm vào bất kỳ dòng lời nào để tua nhanh đến đoạn đó',
           '[00:16.00] Đổi tốc độ phát từ 0.5x đến 2.0x linh hoạt',

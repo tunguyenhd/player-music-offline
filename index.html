@@ -280,8 +280,8 @@
           <div class="settings-card">
             <div class="setting-row">
               <label for="dsp-toggle-settings" class="setting-label-wrap">
-                <span class="setting-title">Bộ xử lý DSP (EQ &amp; Sóng nhạc thật)</span>
-                <span class="setting-desc">Bật Equalizer 5 băng tần và phổ tần số FFT. Tắt mặc định để phát nền khi khóa màn hình iPhone ổn định tối đa.</span>
+                <span class="setting-title">Bộ xử lý DSP (Equalizer)</span>
+                <span class="setting-desc">Bật Equalizer 5 băng tần. Tắt mặc định để phát nền khi khóa màn hình iPhone ổn định tối đa.</span>
               </label>
               <input id="dsp-toggle-settings" type="checkbox" switch class="ios-switch">
             </div>
@@ -363,7 +363,7 @@
           <div class="settings-card">
             <div class="setting-row">
               <div>
-                <p class="setting-title">Aura Music <span id="app-version-badge" class="accent-pill">v1.8.0</span></p>
+                <p class="setting-title">Aura Music <span id="app-version-badge" class="accent-pill">v1.8.1</span></p>
                 <p id="sw-version-text" class="setting-desc">Service Worker: đang kiểm tra...</p>
               </div>
               <button type="button" id="btn-check-update" class="btn btn--surface btn--sm">Cập nhật</button>
@@ -472,7 +472,6 @@
       <!-- Center Stage Mode Switcher -->
       <div class="np-mode-pills" role="tablist" aria-label="Chế độ hiển thị trình phát">
         <button type="button" class="np-mode-btn is-active" role="tab" aria-selected="true" data-np-mode="artwork">Bìa đĩa</button>
-        <button type="button" class="np-mode-btn" role="tab" aria-selected="false" data-np-mode="visualizer">Sóng nhạc</button>
         <button type="button" class="np-mode-btn" role="tab" aria-selected="false" data-np-mode="lyrics">Lời bài hát</button>
       </div>
 
@@ -483,16 +482,7 @@
           <div id="np-art-frame" class="np-art-frame"></div>
         </div>
 
-        <!-- Mode 2: Visualizer -->
-        <div id="np-stage-visualizer" class="np-stage-panel np-viz-panel" hidden>
-          <canvas id="visualizer-canvas" class="visualizer-canvas" width="480" height="300" aria-label="Biểu đồ sóng nhạc trực tiếp"></canvas>
-          <div id="viz-dsp-hint" class="viz-dsp-hint">
-            <span>Đang chạy chế độ sóng mô phỏng nhẹ</span>
-            <button type="button" id="btn-enable-dsp-viz" class="chip-btn chip-btn--primary">Bật phân tích âm thanh thật</button>
-          </div>
-        </div>
-
-        <!-- Mode 3: Synced Lyrics -->
+        <!-- Mode 2: Synced Lyrics -->
         <div id="np-stage-lyrics" class="np-stage-panel np-lyrics-panel" hidden>
           <div id="lyrics-scroll" class="lyrics-scroll"></div>
           <div class="lyrics-footer">

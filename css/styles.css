@@ -1553,29 +1553,6 @@ dialog::backdrop {
   -webkit-user-drag: none;
 }
 
-/* Visualizer Stage */
-.np-viz-panel {
-  gap: 12px;
-}
-
-.visualizer-canvas {
-  width: 100%;
-  max-height: 250px;
-  border-radius: 20px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-}
-
-.viz-dsp-hint {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  font-size: 0.78rem;
-  color: rgba(255, 255, 255, 0.72);
-}
-
 /* Synced Lyrics Stage */
 .np-lyrics-panel {
   justify-content: space-between;
@@ -2680,17 +2657,6 @@ body.kb-open .mini-player {
     min-block-size: 38px;
     flex-direction: row;
     gap: 6px;
-  }
-  .np-viz-panel {
-    gap: 6px;
-  }
-  .visualizer-canvas {
-    width: 100%;
-    height: 100%;
-    max-height: 48dvh;
-  }
-  .viz-dsp-hint {
-    font-size: 0.72rem;
   }
   .lyric-line {
     font-size: 0.98rem;

@@ -1,4 +1,4 @@
-// Bulletproof HTML5 Audio Engine + Lazy 5-Band Web Audio EQ & Analyser + Media Session API + Sleep Timer + A-B Loop
+// Bulletproof HTML5 Audio Engine + Lazy 5-Band Web Audio EQ + Media Session API + Sleep Timer + A-B Loop
 
 export const EQ_BANDS = [
   { freq: 60, label: '60Hz', name: 'Bass', type: 'lowshelf' },
@@ -28,13 +28,11 @@ export class AudioEngine extends EventTarget {
     this.currentTrack = null;
     this._setupAudioElement(this.audio);
 
-    // Web Audio API (lazily connected when user activates EQ / Visualizer)
+    // Web Audio API (lazily connected when user activates 5-band EQ)
     this.audioCtx = null;
     this.sourceNode = null;
     this.filters = [];
-    this.analyser = null;
     this.gainNode = null;
-    this.freqData = null;
     this.dspActive = false;
     this.eqGains = [0, 0, 0, 0, 0];
     this.eqPreset = 'flat';
@@ -455,7 +453,7 @@ export class AudioEngine extends EventTarget {
     this._emit('ratechange', { playbackRate: r });
   }
 
-  // Lazy Web Audio DSP Graph (5-band EQ + FFT Analyser)
+  // Lazy Web Audio DSP Graph (5-band EQ)
   enableDSP() {
     if (this.dspActive) {
       if (this.audioCtx && this.audioCtx.state === 'suspended') {
@@ -477,10 +475,6 @@ export class AudioEngine extends EventTarget {
         filter.gain.value = this.eqGains[i] || 0;
         return filter;
       });
-      this.analyser = this.audioCtx.createAnalyser();
-      this.analyser.fftSize = 128;
-      this.analyser.smoothingTimeConstant = 0.82;
-      this.freqData = new Uint8Array(this.analyser.frequencyBinCount);
 
       this.gainNode = this.audioCtx.createGain();
       this.gainNode.gain.value = this.canSetVolume ? 1 : this.baseVolume;
@@ -490,8 +484,7 @@ export class AudioEngine extends EventTarget {
         prev.connect(f);
         prev = f;
       }
-      prev.connect(this.analyser);
-      this.analyser.connect(this.gainNode);
+      prev.connect(this.gainNode);
       this.gainNode.connect(this.audioCtx.destination);
 
       this.dspActive = true;
@@ -523,9 +516,7 @@ export class AudioEngine extends EventTarget {
     this.audioCtx = null;
     this.sourceNode = null;
     this.filters = [];
-    this.analyser = null;
     this.gainNode = null;
-    this.freqData = null;
     this.dspActive = false;
 
     const fresh = document.createElement('audio');
@@ -587,12 +578,6 @@ export class AudioEngine extends EventTarget {
       });
     }
     this._emit('eqchange', { gains: [...this.eqGains], preset: this.eqPreset, dspActive: this.dspActive });
-  }
-
-  getFrequencyData() {
-    if (!this.dspActive || !this.analyser || !this.freqData) return null;
-    this.analyser.getByteFrequencyData(this.freqData);
-    return this.freqData;
   }
 
   // Sleep Timer

@@ -27,7 +27,7 @@ import {
 import { AudioEngine, EQ_BANDS, EQ_PRESETS } from './audio-engine.js';
 // sample-generator.js is loaded lazily (only when the user asks for demo tracks)
 
-const APP_VERSION = '1.8.0';
+const APP_VERSION = '1.8.1';
 
 // Safe ID generator (works on both HTTPS and HTTP LAN IPs on iOS Safari)
 function makeId(prefix = 'trk') {
@@ -68,7 +68,7 @@ const state = {
   repeat: 'off', // 'off' | 'all' | 'one'
 
   // UI states
-  npMode: 'artwork', // 'artwork' | 'visualizer' | 'lyrics'
+  npMode: 'artwork', // 'artwork' | 'lyrics'
   showRemainingTime: false,
   isSeeking: false,
   parsedLyrics: { synced: false, lines: [] },
@@ -81,8 +81,6 @@ const state = {
   theme: 'dark',
   lastPositionSaveAt: 0,
   deferredInstallPrompt: null,
-  vizAnimId: null,
-  vizCache: null,
   toastTimer: null,
   searchTimer: null,
   coverCache: new Map(), // trackId -> full-size cover dataURL (small LRU)
@@ -1306,120 +1304,17 @@ function updateActiveLyricLine(currentTime, forceScroll = false) {
   }
 }
 
-// Canvas roundRect is iOS 16+; fall back to plain rects on older iPhones
-function fillRoundBar(ctx, x, y, w, h, r) {
-  if (typeof ctx.roundRect === 'function') {
-    ctx.beginPath();
-    ctx.roundRect(x, y, w, h, r);
-    ctx.fill();
-  } else {
-    ctx.fillRect(x, y, w, h);
-  }
-}
-
-// Canvas Audio Visualizer (Real FFT when DSP active, gentle reactive wave when DSP off)
-function startVisualizerLoop() {
-  stopVisualizerLoop();
-  const canvas = $('#visualizer-canvas');
-  const ctx = canvas.getContext('2d');
-
-  const draw = (ts) => {
-    if (!$('#now-playing-dialog').open || state.npMode !== 'visualizer') {
-      state.vizAnimId = null;
-      return;
-    }
-
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const rect = canvas.getBoundingClientRect();
-    const w = Math.max(260, Math.round(rect.width * dpr));
-    const h = Math.max(160, Math.round(rect.height * dpr));
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-    }
-
-    ctx.clearRect(0, 0, w, h);
-    const bars = 36;
-    const gap = Math.max(3, Math.round(w * 0.01));
-    const barW = (w - gap * (bars + 1)) / bars;
-    const freq = engine.getFrequencyData();
-    const playing = engine.isPlaying;
-
-    // Cache gradient: re-create only when canvas size or track accent changes (no getComputedStyle per frame)
-    const accent = getCurrentTrack()?.accentColor || '#ff3b8d';
-    if (!state.vizCache || state.vizCache.w !== w || state.vizCache.h !== h || state.vizCache.accent !== accent) {
-      const grad = ctx.createLinearGradient(0, h, 0, h * 0.12);
-      grad.addColorStop(0, accent);
-      grad.addColorStop(0.6, '#a855f7');
-      grad.addColorStop(1, '#38bdf8');
-      state.vizCache = { w, h, accent, grad };
-    }
-    ctx.fillStyle = state.vizCache.grad;
-
-    const baseline = h * 0.78;
-    for (let i = 0; i < bars; i++) {
-      let norm = 0.06;
-      if (freq) {
-        const bin = Math.min(freq.length - 1, Math.floor((i / bars) * (freq.length * 0.72)));
-        norm = Math.max(0.05, freq[bin] / 255);
-      } else if (playing) {
-        const t = ts * 0.0032;
-        norm = 0.18 +
-          0.26 * Math.abs(Math.sin(t + i * 0.34)) +
-          0.18 * Math.abs(Math.cos(t * 1.4 - i * 0.21)) +
-          0.12 * Math.sin(t * 2.3 + i * 0.65) ** 2;
-      }
-
-      const barH = Math.max(6 * dpr, norm * (h * 0.66));
-      const x = gap + i * (barW + gap);
-      const y = baseline - barH;
-      const r = Math.min(barW / 2, 6 * dpr);
-
-      ctx.globalAlpha = 1;
-      fillRoundBar(ctx, x, y, barW, barH, r);
-
-      // Subtle mirror reflection
-      ctx.globalAlpha = 0.22;
-      fillRoundBar(ctx, x, baseline + 3 * dpr, barW, barH * 0.25, r);
-    }
-    ctx.globalAlpha = 1;
-
-    // Paused: draw one idle frame then stop the loop (restarted by the 'play' event)
-    if (!playing) {
-      state.vizAnimId = null;
-      return;
-    }
-
-    state.vizAnimId = requestAnimationFrame(draw);
-  };
-
-  state.vizAnimId = requestAnimationFrame(draw);
-}
-
-function stopVisualizerLoop() {
-  if (state.vizAnimId) {
-    cancelAnimationFrame(state.vizAnimId);
-    state.vizAnimId = null;
-  }
-}
-
 function setNowPlayingMode(mode) {
-  state.npMode = mode;
+  state.npMode = mode === 'lyrics' ? 'lyrics' : 'artwork';
   for (const btn of $$('[data-np-mode]')) {
-    const active = btn.dataset.npMode === mode;
+    const active = btn.dataset.npMode === state.npMode;
     btn.classList.toggle('is-active', active);
     btn.setAttribute('aria-selected', active ? 'true' : 'false');
   }
-  $('#np-stage-artwork').hidden = mode !== 'artwork';
-  $('#np-stage-visualizer').hidden = mode !== 'visualizer';
-  $('#np-stage-lyrics').hidden = mode !== 'lyrics';
+  $('#np-stage-artwork').hidden = state.npMode !== 'artwork';
+  $('#np-stage-lyrics').hidden = state.npMode !== 'lyrics';
 
-  if (mode === 'visualizer' && $('#now-playing-dialog').open) {
-    startVisualizerLoop();
-  } else {
-    stopVisualizerLoop();
-  }
-  if (mode === 'lyrics') {
+  if (state.npMode === 'lyrics') {
     updateActiveLyricLine(engine.currentTime, true);
   }
 }
@@ -1449,7 +1344,6 @@ function buildEqualizerUI() {
 function syncEqualizerUI() {
   $('#dsp-toggle-settings').checked = engine.dspActive;
   $('#dsp-toggle-eq').checked = engine.dspActive;
-  $('#viz-dsp-hint').hidden = engine.dspActive;
 
   for (const btn of $$('[data-eq-preset]')) {
     btn.classList.toggle('is-active', btn.dataset.eqPreset === engine.eqPreset);
@@ -2071,11 +1965,9 @@ function bindEvents() {
     if (!getCurrentTrack()) return;
     npDialog.showModal();
     updateTimeUI(engine.currentTime, engine.duration);
-    if (state.npMode === 'visualizer') startVisualizerLoop();
     if (state.npMode === 'lyrics') updateActiveLyricLine(engine.currentTime, true);
   });
   $('#btn-np-close').addEventListener('click', () => npDialog.close());
-  npDialog.addEventListener('close', () => stopVisualizerLoop());
 
   // Gentle touch swipe-down on Now Playing header/artwork to dismiss
   let touchStartY = 0;
@@ -2238,7 +2130,7 @@ function bindEvents() {
       if (ok) {
         showToast(isIOSDevice()
           ? 'Đã bật EQ (trên iPhone tắt DSP để phát nền khi khóa máy ổn định nhất)'
-          : 'Đã bật bộ xử lý EQ & Sóng nhạc thật');
+          : 'Đã bật bộ xử lý Equalizer 5 băng tần');
       } else {
         showToast('Trình duyệt không hỗ trợ Web Audio DSP');
       }
@@ -2251,7 +2143,6 @@ function bindEvents() {
   };
   $('#dsp-toggle-settings').addEventListener('change', (e) => handleDspToggle(e.target.checked));
   $('#dsp-toggle-eq').addEventListener('change', (e) => handleDspToggle(e.target.checked));
-  $('#btn-enable-dsp-viz').addEventListener('click', () => handleDspToggle(true));
 
   $('#eq-presets').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-eq-preset]');
@@ -2575,11 +2466,6 @@ function bindEvents() {
 
   // Audio Engine Events
   engine.addEventListener('play', updatePlayStateUI);
-  engine.addEventListener('play', () => {
-    if ($('#now-playing-dialog').open && state.npMode === 'visualizer' && !state.vizAnimId) {
-      startVisualizerLoop();
-    }
-  });
   engine.addEventListener('play-blocked', () => {
     updatePlayStateUI();
     showToast('Chạm nút Phát để bắt đầu nghe');
