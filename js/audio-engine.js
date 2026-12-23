@@ -45,6 +45,14 @@ export class AudioEngine extends EventTarget {
     // Volume & playback rate
     this.baseVolume = 1;
     this.playbackRate = 1;
+    // iOS Safari ignores audio.volume (hardware buttons only) — detect it once
+    this.canSetVolume = AudioEngine.detectVolumeSupport();
+
+    // iOS autoplay unlock state
+    this.activated = false;
+    this._unlocking = false;
+    this._loadToken = 0;
+    this.artworkUrl = null;
 
     // Sleep timer state
     this.sleepTimerMode = 'off'; // 'off' | 'countdown' | 'end-of-track'
@@ -70,8 +78,83 @@ export class AudioEngine extends EventTarget {
     this.dispatchEvent(new CustomEvent(name, { detail }));
   }
 
+  static detectVolumeSupport() {
+    try {
+      const probe = document.createElement('audio');
+      probe.volume = 0.5;
+      return Math.abs(probe.volume - 0.5) < 0.01;
+    } catch {
+      return false;
+    }
+  }
+
+  // Effective volume path: element volume where supported, otherwise the Web Audio gain node (iOS + DSP)
+  _applyVolume(v) {
+    if (this.canSetVolume) {
+      this.audio.volume = v;
+    } else if (this.gainNode && this.audioCtx) {
+      this.gainNode.gain.setTargetAtTime(v, this.audioCtx.currentTime, 0.02);
+    }
+  }
+
+  get volumeControllable() {
+    return this.canSetVolume || this.dspActive;
+  }
+
+  /**
+   * Must be called synchronously inside a user gesture (tap) handler BEFORE any await.
+   * iOS only allows programmatic play() on a media element that was first played from a gesture;
+   * starting a track after an IndexedDB read would otherwise be blocked.
+   */
+  unlock() {
+    if (this.activated) return;
+    this.activated = true;
+    const token = this._loadToken;
+    this._unlocking = true;
+    this.audio.muted = true;
+    if (!this.audio.src) {
+      this.audio.src = AudioEngine.silentUrl();
+    }
+    let p;
+    try {
+      p = this.audio.play();
+    } catch {
+      p = Promise.reject();
+    }
+    Promise.resolve(p)
+      .then(() => {
+        if (this._loadToken === token) this.audio.pause();
+      })
+      .catch(() => {
+        if (this._loadToken === token) this.activated = false;
+      })
+      .finally(() => {
+        if (this._loadToken === token) {
+          this.audio.muted = false;
+          this._unlocking = false;
+        }
+      });
+  }
+
+  static silentUrl() {
+    if (!AudioEngine._silent) {
+      const samples = 800; // 0.1s @ 8kHz, 8-bit mono
+      const buf = new ArrayBuffer(44 + samples);
+      const v = new DataView(buf);
+      const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+      w(0, 'RIFF'); v.setUint32(4, 36 + samples, true); w(8, 'WAVE'); w(12, 'fmt ');
+      v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+      v.setUint32(24, 8000, true); v.setUint32(28, 8000, true); v.setUint16(32, 1, true);
+      v.setUint16(34, 8, true); w(36, 'data'); v.setUint32(40, samples, true);
+      for (let i = 0; i < samples; i++) v.setUint8(44 + i, 128);
+      AudioEngine._silent = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+    }
+    return AudioEngine._silent;
+  }
+
   _bindAudioEvents() {
     this.audio.addEventListener('play', () => {
+      if (this._unlocking) return;
       if (this.audioCtx && this.audioCtx.state === 'suspended') {
         this.audioCtx.resume().catch(() => {});
       }
@@ -80,11 +163,13 @@ export class AudioEngine extends EventTarget {
     });
 
     this.audio.addEventListener('pause', () => {
+      if (this._unlocking) return;
       this._updateMediaSessionPlaybackState();
       this._emit('pause');
     });
 
     this.audio.addEventListener('timeupdate', () => {
+      if (this._unlocking) return;
       const t = this.audio.currentTime;
       // Handle A-B loop
       if (this.loopA !== null && this.loopB !== null && this.loopB > this.loopA + 0.3) {
@@ -99,6 +184,7 @@ export class AudioEngine extends EventTarget {
     });
 
     this.audio.addEventListener('loadedmetadata', () => {
+      if (this._unlocking) return;
       this._updatePositionState();
       this._emit('loadedmetadata', { duration: this.duration });
     });
@@ -108,6 +194,7 @@ export class AudioEngine extends EventTarget {
     });
 
     this.audio.addEventListener('ended', () => {
+      if (this._unlocking || !this.currentTrack) return;
       if (this.sleepTimerMode === 'end-of-track') {
         this.clearSleepTimer();
         this.pause();
@@ -118,6 +205,7 @@ export class AudioEngine extends EventTarget {
     });
 
     this.audio.addEventListener('error', () => {
+      if (this._unlocking || !this.currentObjectUrl) return;
       this._emit('error', { error: this.audio.error });
     });
   }
@@ -154,12 +242,12 @@ export class AudioEngine extends EventTarget {
     });
   }
 
-  _updateMediaSessionMetadata(track) {
+  _updateMediaSessionMetadata(track, artworkUrl = this.artworkUrl) {
     if (!('mediaSession' in navigator) || !track) return;
     try {
       const artwork = [];
-      if (track.coverDataUrl) {
-        artwork.push({ src: track.coverDataUrl, sizes: '512x512', type: 'image/jpeg' });
+      if (artworkUrl) {
+        artwork.push({ src: artworkUrl, sizes: '512x512', type: 'image/jpeg' });
       } else {
         artwork.push(
           { src: new URL('./icons/icon-192.png', window.location.href).href, sizes: '192x192', type: 'image/png' },
@@ -218,18 +306,29 @@ export class AudioEngine extends EventTarget {
     return this.currentTrack?.duration || 0;
   }
 
-  async loadTrack(track, blob, { autoPlay = true, startAt = 0 } = {}) {
+  setArtwork(track, url) {
+    this.artworkUrl = url || null;
+    if (track && this.currentTrack && track.id === this.currentTrack.id) {
+      this._updateMediaSessionMetadata(track, this.artworkUrl);
+    }
+  }
+
+  async loadTrack(track, blob, { autoPlay = true, startAt = 0, artworkUrl = null } = {}) {
+    this._loadToken++;
+    this._unlocking = false;
+    this.audio.muted = false;
     if (this.currentObjectUrl) {
       URL.revokeObjectURL(this.currentObjectUrl);
       this.currentObjectUrl = null;
     }
 
     this.currentTrack = track;
+    this.artworkUrl = artworkUrl;
     this.clearABLoop();
     this.currentObjectUrl = URL.createObjectURL(blob);
     this.audio.src = this.currentObjectUrl;
     this.audio.playbackRate = this.playbackRate;
-    this.audio.volume = this.baseVolume;
+    this._applyVolume(this.baseVolume);
     this.audio.load();
 
     this._updateMediaSessionMetadata(track);
@@ -250,12 +349,15 @@ export class AudioEngine extends EventTarget {
   }
 
   async play() {
-    if (!this.audio.src) return false;
+    if (!this.audio.src || !this.currentObjectUrl) return false;
+    // Call play() first (synchronously within the gesture); resume the AudioContext in parallel
+    const playPromise = this.audio.play();
     if (this.audioCtx && this.audioCtx.state === 'suspended') {
-      await this.audioCtx.resume().catch(() => {});
+      this.audioCtx.resume().catch(() => {});
     }
     try {
-      await this.audio.play();
+      await playPromise;
+      this.activated = true;
       return true;
     } catch (err) {
       this._emit('play-blocked', { error: err });
@@ -291,10 +393,7 @@ export class AudioEngine extends EventTarget {
   setVolume(val) {
     const v = Math.max(0, Math.min(1, Number(val)));
     this.baseVolume = v;
-    this.audio.volume = v;
-    if (this.gainNode && this.audioCtx) {
-      this.gainNode.gain.setTargetAtTime(1, this.audioCtx.currentTime, 0.02);
-    }
+    this._applyVolume(v);
     this._emit('volumechange', { volume: v });
   }
 
@@ -334,7 +433,7 @@ export class AudioEngine extends EventTarget {
       this.freqData = new Uint8Array(this.analyser.frequencyBinCount);
 
       this.gainNode = this.audioCtx.createGain();
-      this.gainNode.gain.value = 1;
+      this.gainNode.gain.value = this.canSetVolume ? 1 : this.baseVolume;
 
       let prev = this.sourceNode;
       for (const f of this.filters) {
@@ -406,13 +505,13 @@ export class AudioEngine extends EventTarget {
       if (remainingMs <= 0) {
         this.clearSleepTimer();
         this.pause();
-        this.audio.volume = this.baseVolume;
+        this._applyVolume(this.baseVolume);
         this._emit('sleeptimer-triggered');
         return;
       }
       // Smooth 5-second volume fade out before stopping
       if (remainingMs <= 5000 && this.isPlaying) {
-        this.audio.volume = Math.max(0.02, this.baseVolume * (remainingMs / 5000));
+        this._applyVolume(Math.max(0.02, this.baseVolume * (remainingMs / 5000)));
       }
       this._emit('sleeptimer-update', this.getSleepTimerState());
     }, 500);
@@ -431,7 +530,7 @@ export class AudioEngine extends EventTarget {
     }
     this.sleepTimerMode = 'off';
     this.sleepEndTime = 0;
-    this.audio.volume = this.baseVolume;
+    this._applyVolume(this.baseVolume);
     this._emit('sleeptimer-update', this.getSleepTimerState());
   }
 

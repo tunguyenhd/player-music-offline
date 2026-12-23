@@ -64,9 +64,10 @@ const server = http.createServer(async (req, res) => {
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
     const data = await fs.readFile(filePath);
 
+    const isCodeAsset = ['.html', '.css', '.js', '.mjs', '.webmanifest'].includes(ext);
     res.writeHead(200, {
       'Content-Type': contentType,
-      'Cache-Control': ext === '.html' || pathname === '/sw.js' ? 'no-cache' : 'public, max-age=3600',
+      'Cache-Control': isCodeAsset ? 'no-cache' : 'public, max-age=86400',
       'X-Content-Type-Options': 'nosniff'
     });
     res.end(data);

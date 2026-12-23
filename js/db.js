@@ -2,7 +2,7 @@
 // Separates lightweight track metadata from heavy audio ArrayBuffers for fast startup on iPhone Safari.
 
 const DB_NAME = 'AuraMusicDB';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 let dbPromise = null;
 
@@ -12,6 +12,32 @@ export function openDB() {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = (event) => {
       const db = event.target.result;
+      const upgradeTx = event.target.transaction;
+      if (!db.objectStoreNames.contains('covers')) {
+        db.createObjectStore('covers', { keyPath: 'id' });
+      }
+      // v1 -> v2: move full-size cover art out of track metadata so the library list stays light
+      if (event.oldVersion >= 1 && db.objectStoreNames.contains('tracks')) {
+        const tracksStore = upgradeTx.objectStore('tracks');
+        const coversStore = upgradeTx.objectStore('covers');
+        tracksStore.openCursor().onsuccess = (e) => {
+          const cursor = e.target.result;
+          if (!cursor) return;
+          const value = cursor.value;
+          if ('coverDataUrl' in value) {
+            if (value.coverDataUrl) {
+              coversStore.put({ id: value.id, dataUrl: value.coverDataUrl });
+              value.hasCover = true;
+              value.coverThumb = null;
+            } else {
+              value.hasCover = false;
+            }
+            delete value.coverDataUrl;
+            cursor.update(value);
+          }
+          cursor.continue();
+        };
+      }
       if (!db.objectStoreNames.contains('tracks')) {
         const trackStore = db.createObjectStore('tracks', { keyPath: 'id' });
         trackStore.createIndex('dateAdded', 'dateAdded', { unique: false });
@@ -47,10 +73,13 @@ function reqPromise(req) {
   });
 }
 
-export async function addTrack(trackMeta, arrayBuffer, mimeType) {
+export async function addTrack(trackMeta, arrayBuffer, mimeType, coverDataUrl = null) {
   const db = await openDB();
-  const tx = db.transaction(['tracks', 'audioData'], 'readwrite');
+  const tx = db.transaction(['tracks', 'audioData', 'covers'], 'readwrite');
   tx.objectStore('tracks').put(trackMeta);
+  if (coverDataUrl) {
+    tx.objectStore('covers').put({ id: trackMeta.id, dataUrl: coverDataUrl });
+  }
   tx.objectStore('audioData').put({
     id: trackMeta.id,
     buffer: arrayBuffer,
@@ -75,6 +104,21 @@ export async function getTrackAudioBlob(id) {
   return new Blob([record.buffer], { type: record.mimeType || 'audio/mpeg' });
 }
 
+export async function getCover(id) {
+  const db = await openDB();
+  const tx = db.transaction('covers', 'readonly');
+  const row = await reqPromise(tx.objectStore('covers').get(id));
+  return row ? row.dataUrl : null;
+}
+
+export async function setCover(id, dataUrl) {
+  const db = await openDB();
+  const tx = db.transaction('covers', 'readwrite');
+  if (dataUrl) tx.objectStore('covers').put({ id, dataUrl });
+  else tx.objectStore('covers').delete(id);
+  await txDone(tx);
+}
+
 export async function updateTrackMeta(id, patch) {
   const db = await openDB();
   const tx = db.transaction('tracks', 'readwrite');
@@ -89,9 +133,10 @@ export async function updateTrackMeta(id, patch) {
 
 export async function deleteTrack(id) {
   const db = await openDB();
-  const tx = db.transaction(['tracks', 'audioData', 'playlists'], 'readwrite');
+  const tx = db.transaction(['tracks', 'audioData', 'covers', 'playlists'], 'readwrite');
   tx.objectStore('tracks').delete(id);
   tx.objectStore('audioData').delete(id);
+  tx.objectStore('covers').delete(id);
 
   const plStore = tx.objectStore('playlists');
   const playlists = await reqPromise(plStore.getAll());
@@ -107,9 +152,10 @@ export async function deleteTrack(id) {
 
 export async function clearAllTracks() {
   const db = await openDB();
-  const tx = db.transaction(['tracks', 'audioData', 'playlists'], 'readwrite');
+  const tx = db.transaction(['tracks', 'audioData', 'covers', 'playlists'], 'readwrite');
   tx.objectStore('tracks').clear();
   tx.objectStore('audioData').clear();
+  tx.objectStore('covers').clear();
   const plStore = tx.objectStore('playlists');
   const playlists = await reqPromise(plStore.getAll());
   for (const pl of playlists) {

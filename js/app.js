@@ -11,18 +11,21 @@ import {
   deletePlaylist,
   getSetting,
   setSetting,
-  getStorageInfo
+  getStorageInfo,
+  getCover,
+  setCover
 } from './db.js';
 import {
   extractTrackMetadata,
   processCoverImage,
+  makeThumbFromDataUrl,
   getFallbackPalette,
   parseLyrics,
   formatTime,
   formatBytes
 } from './metadata.js';
 import { AudioEngine, EQ_BANDS, EQ_PRESETS } from './audio-engine.js';
-import { generateDemoTracks } from './sample-generator.js';
+// sample-generator.js is loaded lazily (only when the user asks for demo tracks)
 
 // Safe ID generator (works on both HTTPS and HTTP LAN IPs on iOS Safari)
 function makeId(prefix = 'trk') {
@@ -77,7 +80,10 @@ const state = {
   lastPositionSaveAt: 0,
   deferredInstallPrompt: null,
   vizAnimId: null,
-  toastTimer: null
+  vizCache: null,
+  toastTimer: null,
+  searchTimer: null,
+  coverCache: new Map() // trackId -> full-size cover dataURL (small LRU)
 };
 
 const engine = new AudioEngine($('#audio-player'));
@@ -101,13 +107,54 @@ function showToast(msg) {
   }, 2600);
 }
 
-// Safe Cover Renderer
-function renderCoverHTML(track, fallbackSeed = 'aura') {
-  if (track?.coverDataUrl) {
-    return `<img src="${track.coverDataUrl}" alt="" loading="lazy">`;
+// Safe Cover Renderer (list rows / mini player use the small thumbnail)
+function renderCoverHTML(track, fallbackSeed = 'aura', fullUrl = null) {
+  const src = fullUrl || track?.coverThumb;
+  if (src) {
+    return `<img src="${src}" alt="" loading="lazy" decoding="async">`;
   }
   const pal = getFallbackPalette(track ? `${track.title}-${track.artist}` : fallbackSeed);
   return `<div class="cover-fallback" style="background: linear-gradient(135deg, ${pal.bg1}, ${pal.bg2});">${ICON_NOTE_SVG}</div>`;
+}
+
+const COVER_CACHE_MAX = 12;
+
+async function getFullCoverUrl(track) {
+  if (!track || !track.hasCover) return null;
+  if (state.coverCache.has(track.id)) {
+    const url = state.coverCache.get(track.id);
+    state.coverCache.delete(track.id);
+    state.coverCache.set(track.id, url); // refresh LRU order
+    return url;
+  }
+  const url = await getCover(track.id).catch(() => null);
+  if (url) {
+    state.coverCache.set(track.id, url);
+    if (state.coverCache.size > COVER_CACHE_MAX) {
+      state.coverCache.delete(state.coverCache.keys().next().value);
+    }
+  }
+  return url;
+}
+
+// One-time background job: build small thumbnails for tracks migrated from the v1 database
+async function backfillThumbnails() {
+  const pending = state.tracks.filter((t) => t.hasCover && !t.coverThumb);
+  if (!pending.length) return;
+  for (const t of pending) {
+    const full = await getCover(t.id).catch(() => null);
+    const thumb = await makeThumbFromDataUrl(full);
+    const updated = await updateTrackMeta(t.id, thumb ? { coverThumb: thumb } : { hasCover: Boolean(full) });
+    if (updated) {
+      state.trackMap.set(t.id, updated);
+      const idx = state.tracks.findIndex((x) => x.id === t.id);
+      if (idx >= 0) state.tracks[idx] = updated;
+    }
+    await new Promise((r) => setTimeout(r, 0)); // yield to keep UI responsive
+  }
+  renderAllViews();
+  const cur = getCurrentTrack();
+  if (cur) updateNowPlayingMeta(state.trackMap.get(cur.id));
 }
 
 function escapeHtml(str) {
@@ -208,9 +255,11 @@ function isIOSDevice() {
 
 function initPWA() {
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {
-      // Service worker requires HTTPS or localhost; silently ignore on HTTP LAN IPs
-    });
+    navigator.serviceWorker.register('./sw.js')
+      .then((reg) => reg.update().catch(() => {}))
+      .catch(() => {
+        // Service worker requires HTTPS or localhost; silently ignore on HTTP LAN IPs
+      });
   }
 
   const standalone = isStandaloneMode();
@@ -341,10 +390,11 @@ async function importFiles(fileList) {
           lastPlayedAt: null,
           isFavorite: false,
           lyrics: meta.lyrics || '',
-          coverDataUrl: meta.coverDataUrl,
+          hasCover: Boolean(meta.coverDataUrl),
+          coverThumb: meta.coverThumb || null,
           accentColor: meta.accentColor
         };
-        await addTrack(trackRecord, buffer, trackRecord.mimeType);
+        await addTrack(trackRecord, buffer, trackRecord.mimeType, meta.coverDataUrl);
         newlyAdded.push(trackRecord);
         importedCount++;
       } catch (err) {
@@ -410,9 +460,13 @@ function guessMimeType(fileName) {
 }
 
 async function importDemoTracks() {
+  engine.unlock(); // still inside the tap gesture
+  showToast('Đang tạo nhạc mẫu...');
+  const { generateDemoTracks } = await import('./sample-generator.js');
   const demos = generateDemoTracks();
   for (const item of demos) {
-    await addTrack(item.meta, item.buffer, item.meta.mimeType);
+    const { coverDataUrl, ...meta } = item.meta;
+    await addTrack(meta, item.buffer, meta.mimeType, coverDataUrl);
   }
   await loadLibraryData();
   showToast('Đã thêm 2 bài nhạc mẫu kèm lời karaoke!');
@@ -432,6 +486,7 @@ function shuffleArray(arr) {
 }
 
 async function startQueue(trackIds, startIndex = 0, sourceLabel = 'Thư viện', { autoPlay = true, forceShuffle = null, startAt = 0 } = {}) {
+  if (autoPlay) engine.unlock(); // must run synchronously inside the tap, before any await
   const validIds = trackIds.filter((id) => state.trackMap.has(id));
   if (!validIds.length) {
     showToast('Danh sách hiện chưa có bài hát nào');
@@ -443,7 +498,7 @@ async function startQueue(trackIds, startIndex = 0, sourceLabel = 'Thư viện',
 
   if (forceShuffle === true) {
     state.shuffle = true;
-    await setSetting('shuffle', true);
+    setSetting('shuffle', true).catch(() => {});
     state.queue = shuffleArray(validIds);
     state.queueIndex = 0;
   } else if (state.shuffle) {
@@ -461,16 +516,23 @@ async function startQueue(trackIds, startIndex = 0, sourceLabel = 'Thư viện',
 }
 
 async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
+  if (autoPlay) engine.unlock();
   if (index < 0 || index >= state.queue.length) return;
   state.queueIndex = index;
   const track = getCurrentTrack();
   if (!track) return;
 
-  const blob = await getTrackAudioBlob(track.id);
+  // Fetch audio + full-size cover in parallel
+  const [blob, coverUrl] = await Promise.all([
+    getTrackAudioBlob(track.id),
+    getFullCoverUrl(track)
+  ]);
   if (!blob) {
     showToast('Không tìm thấy dữ liệu âm thanh của bài này');
     return;
   }
+  // A newer request superseded this one while we were reading IndexedDB
+  if (getCurrentTrack()?.id !== track.id) return;
 
   // Update accent color dynamically
   document.documentElement.style.setProperty('--track-accent', track.accentColor || '#ff3b8d');
@@ -480,12 +542,12 @@ async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
   setSetting('lastQueueIds', state.queue.slice(0, 200)).catch(() => {});
   setSetting('lastPosition', startAt).catch(() => {});
 
-  updateNowPlayingMeta(track);
+  updateNowPlayingMeta(track, coverUrl);
   renderLyricsView(track);
   renderTrackListsHighlight();
-  renderQueueSheet();
+  if ($('#queue-dialog').open) renderQueueSheet();
 
-  await engine.loadTrack(track, blob, { autoPlay, startAt });
+  await engine.loadTrack(track, blob, { autoPlay, startAt, artworkUrl: coverUrl });
 
   if (autoPlay) {
     const updated = await updateTrackMeta(track.id, {
@@ -588,6 +650,7 @@ function switchTab(tabName) {
   $('#view-title').textContent = titles[tabName] || 'Aura Music';
   document.title = `${titles[tabName] || 'Aura Music'} | Aura Music`;
 
+  if (tabName === 'library') renderLibraryView();
   if (tabName === 'browse') renderBrowseView();
   if (tabName === 'playlists') renderPlaylistsView();
   if (tabName === 'settings') updateStorageDisplay();
@@ -702,7 +765,7 @@ function renderBrowseView() {
     }
     const al = albumsMap.get(albumName);
     al.tracks.push(t);
-    if (!al.coverTrack.coverDataUrl && t.coverDataUrl) al.coverTrack = t;
+    if (!al.coverTrack.coverThumb && t.coverThumb) al.coverTrack = t;
 
     const artistName = t.artist || 'Nghệ sĩ chưa rõ';
     if (!artistsMap.has(artistName)) {
@@ -710,7 +773,7 @@ function renderBrowseView() {
     }
     const ar = artistsMap.get(artistName);
     ar.tracks.push(t);
-    if (!ar.coverTrack.coverDataUrl && t.coverDataUrl) ar.coverTrack = t;
+    if (!ar.coverTrack.coverThumb && t.coverThumb) ar.coverTrack = t;
   }
 
   const albumsGrid = $('#browse-albums-grid');
@@ -738,8 +801,8 @@ function renderBrowseView() {
       .map((ar) => {
         const pal = getFallbackPalette(ar.name);
         const totalDur = ar.tracks.reduce((s, x) => s + (x.duration || 0), 0);
-        const avatar = ar.coverTrack.coverDataUrl
-          ? `<img src="${ar.coverTrack.coverDataUrl}" alt="">`
+        const avatar = ar.coverTrack.coverThumb
+          ? `<img src="${ar.coverTrack.coverThumb}" alt="" loading="lazy" decoding="async">`
           : escapeHtml((ar.name[0] || '♪').toUpperCase());
         return `
           <li class="group-row">
@@ -794,7 +857,7 @@ function renderPlaylistsView() {
 
   listEl.innerHTML = state.playlists.map((pl) => {
     const validTracks = (pl.trackIds || []).map((id) => state.trackMap.get(id)).filter(Boolean);
-    const coverTrack = validTracks.find((t) => t.coverDataUrl) || validTracks[0];
+    const coverTrack = validTracks.find((t) => t.coverThumb) || validTracks[0];
     return `
       <li class="group-row">
         <button type="button" class="group-row-btn" data-open-playlist="${pl.id}">
@@ -839,7 +902,7 @@ function renderDetailView() {
   if (!ctx) return;
   const tracks = getDetailTracks();
   const totalDur = tracks.reduce((s, t) => s + (t.duration || 0), 0);
-  const coverTrack = tracks.find((t) => t.coverDataUrl) || tracks[0];
+  const coverTrack = tracks.find((t) => t.coverThumb) || tracks[0];
 
   const badgeLabels = {
     album: 'ALBUM',
@@ -887,15 +950,19 @@ function renderTrackListsHighlight() {
   }
 }
 
+// Only the visible panel is rendered; hidden panels re-render when the user switches to them
 function renderAllViews() {
-  renderLibraryView();
-  renderBrowseView();
-  renderPlaylistsView();
-  if (state.detailContext) renderDetailView();
+  if (state.detailContext) {
+    renderDetailView();
+    return;
+  }
+  if (state.activeTab === 'library') renderLibraryView();
+  else if (state.activeTab === 'browse') renderBrowseView();
+  else if (state.activeTab === 'playlists') renderPlaylistsView();
 }
 
 // Now Playing & Mini Player UI Updates
-function updateNowPlayingMeta(track) {
+function updateNowPlayingMeta(track, fullCoverUrl = undefined) {
   const mini = $('#mini-player');
   if (!track) {
     mini.hidden = true;
@@ -911,16 +978,22 @@ function updateNowPlayingMeta(track) {
   $('#mini-artist').textContent = track.artist;
 
   $('#np-source-name').textContent = state.queueSourceLabel;
-  $('#np-art-frame').innerHTML = renderCoverHTML(track);
+  const full = fullCoverUrl !== undefined ? fullCoverUrl : state.coverCache.get(track.id) || null;
+  $('#np-art-frame').innerHTML = renderCoverHTML(track, 'aura', full);
+  if (fullCoverUrl === undefined && track.hasCover && !full) {
+    getFullCoverUrl(track).then((url) => {
+      if (url && getCurrentTrack()?.id === track.id) {
+        $('#np-art-frame').innerHTML = renderCoverHTML(track, 'aura', url);
+        engine.setArtwork(track, url);
+      }
+    });
+  }
   $('#np-title').textContent = track.title;
   $('#np-artist').textContent = `${track.artist}${track.album ? ` • ${track.album}` : ''}`;
 
+  // Blurred backdrop only needs the tiny thumbnail
   const backdrop = $('#np-backdrop-art');
-  if (track.coverDataUrl) {
-    backdrop.style.backgroundImage = `url("${track.coverDataUrl}")`;
-  } else {
-    backdrop.style.backgroundImage = '';
-  }
+  backdrop.style.backgroundImage = track.coverThumb ? `url("${track.coverThumb}")` : '';
 
   const favBtn = $('#btn-np-fav');
   favBtn.setAttribute('aria-pressed', track.isFavorite ? 'true' : 'false');
@@ -952,13 +1025,23 @@ function updateTimeUI(currentTime, duration) {
   const dur = Number.isFinite(duration) && duration > 0 ? duration : 0;
   const cur = Math.min(dur || currentTime, Math.max(0, currentTime || 0));
 
+  const pct = dur > 0 ? cur / dur : 0;
+  $('#mini-progress-fill').style.transform = `scaleX(${pct})`;
+
+  // Throttled save of playback position
+  const now = Date.now();
+  if (now - state.lastPositionSaveAt > 5000 && cur > 1) {
+    state.lastPositionSaveAt = now;
+    setSetting('lastPosition', cur).catch(() => {});
+  }
+
+  // Skip Now Playing DOM work while the full-screen player is closed
+  if (!$('#now-playing-dialog').open) return;
+
   $('#np-current-time').textContent = formatTime(cur);
   $('#np-total-time').textContent = state.showRemainingTime && dur > 0
     ? `-${formatTime(Math.max(0, dur - cur))}`
     : formatTime(dur);
-
-  const pct = dur > 0 ? (cur / dur) * 100 : 0;
-  $('#mini-progress-fill').style.width = `${pct}%`;
 
   if (!state.isSeeking) {
     const seek = $('#np-seek');
@@ -969,13 +1052,6 @@ function updateTimeUI(currentTime, duration) {
   }
 
   updateActiveLyricLine(cur);
-
-  // Throttled save of playback position
-  const now = Date.now();
-  if (now - state.lastPositionSaveAt > 5000 && cur > 1) {
-    state.lastPositionSaveAt = now;
-    setSetting('lastPosition', cur).catch(() => {});
-  }
 }
 
 function updateNowPlayingBadges() {
@@ -1062,6 +1138,17 @@ function updateActiveLyricLine(currentTime, forceScroll = false) {
   }
 }
 
+// Canvas roundRect is iOS 16+; fall back to plain rects on older iPhones
+function fillRoundBar(ctx, x, y, w, h, r) {
+  if (typeof ctx.roundRect === 'function') {
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, r);
+    ctx.fill();
+  } else {
+    ctx.fillRect(x, y, w, h);
+  }
+}
+
 // Canvas Audio Visualizer (Real FFT when DSP active, gentle reactive wave when DSP off)
 function startVisualizerLoop() {
   stopVisualizerLoop();
@@ -1089,13 +1176,17 @@ function startVisualizerLoop() {
     const barW = (w - gap * (bars + 1)) / bars;
     const freq = engine.getFrequencyData();
     const playing = engine.isPlaying;
-    const accent = getComputedStyle(document.documentElement).getPropertyValue('--track-accent').trim() || '#ff3b8d';
 
-    const grad = ctx.createLinearGradient(0, h, 0, h * 0.12);
-    grad.addColorStop(0, accent);
-    grad.addColorStop(0.6, '#a855f7');
-    grad.addColorStop(1, '#38bdf8');
-    ctx.fillStyle = grad;
+    // Cache gradient: re-create only when canvas size or track accent changes (no getComputedStyle per frame)
+    const accent = getCurrentTrack()?.accentColor || '#ff3b8d';
+    if (!state.vizCache || state.vizCache.w !== w || state.vizCache.h !== h || state.vizCache.accent !== accent) {
+      const grad = ctx.createLinearGradient(0, h, 0, h * 0.12);
+      grad.addColorStop(0, accent);
+      grad.addColorStop(0.6, '#a855f7');
+      grad.addColorStop(1, '#38bdf8');
+      state.vizCache = { w, h, accent, grad };
+    }
+    ctx.fillStyle = state.vizCache.grad;
 
     const baseline = h * 0.78;
     for (let i = 0; i < bars; i++) {
@@ -1116,17 +1207,19 @@ function startVisualizerLoop() {
       const y = baseline - barH;
       const r = Math.min(barW / 2, 6 * dpr);
 
-      ctx.beginPath();
-      ctx.roundRect(x, y, barW, barH, r);
-      ctx.fill();
+      ctx.globalAlpha = 1;
+      fillRoundBar(ctx, x, y, barW, barH, r);
 
       // Subtle mirror reflection
-      ctx.save();
       ctx.globalAlpha = 0.22;
-      ctx.beginPath();
-      ctx.roundRect(x, baseline + 3 * dpr, barW, barH * 0.25, r);
-      ctx.fill();
-      ctx.restore();
+      fillRoundBar(ctx, x, baseline + 3 * dpr, barW, barH * 0.25, r);
+    }
+    ctx.globalAlpha = 1;
+
+    // Paused: draw one idle frame then stop the loop (restarted by the 'play' event)
+    if (!playing) {
+      state.vizAnimId = null;
+      return;
     }
 
     state.vizAnimId = requestAnimationFrame(draw);
@@ -1272,6 +1365,13 @@ function syncSpeedAndABUI() {
     abStatus.textContent = 'Đang tắt';
   }
   updateNowPlayingBadges();
+}
+
+// Volume UI: iOS ignores audio.volume, so the slider only works there when the Web Audio DSP is on
+function syncVolumeUI() {
+  const controllable = engine.volumeControllable;
+  $('.np-volume-row').hidden = !controllable;
+  $('#np-volume-hint').hidden = controllable;
 }
 
 // Queue Sheet UI
@@ -1493,7 +1593,15 @@ function bindEvents() {
   searchInput.addEventListener('input', () => {
     state.searchQuery = searchInput.value;
     clearSearchBtn.hidden = !state.searchQuery;
-    renderLibraryView();
+    // Debounce so large libraries don't re-render on every keystroke
+    clearTimeout(state.searchTimer);
+    state.searchTimer = setTimeout(renderLibraryView, 140);
+  });
+  // Hide fixed tab bar / mini player while the iOS keyboard is up
+  searchInput.addEventListener('focus', () => document.body.classList.add('kb-open'));
+  searchInput.addEventListener('blur', () => document.body.classList.remove('kb-open'));
+  searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') searchInput.blur();
   });
   clearSearchBtn.addEventListener('click', () => {
     state.searchQuery = '';
@@ -1647,6 +1755,7 @@ function bindEvents() {
   $('#btn-expand-player').addEventListener('click', () => {
     if (!getCurrentTrack()) return;
     npDialog.showModal();
+    updateTimeUI(engine.currentTime, engine.duration);
     if (state.npMode === 'visualizer') startVisualizerLoop();
     if (state.npMode === 'lyrics') updateActiveLyricLine(engine.currentTime, true);
   });
@@ -1819,6 +1928,7 @@ function bindEvents() {
       showToast('Đã đặt EQ về cân bằng (tải lại trang để ngắt hoàn toàn DSP)');
     }
     syncEqualizerUI();
+    syncVolumeUI();
   };
   $('#dsp-toggle-settings').addEventListener('change', (e) => handleDspToggle(e.target.checked));
   $('#dsp-toggle-eq').addEventListener('change', (e) => handleDspToggle(e.target.checked));
@@ -1987,6 +2097,7 @@ function bindEvents() {
       if (ok) {
         const wasCurrent = getCurrentTrack()?.id === tid;
         await deleteTrack(tid);
+        state.coverCache.delete(tid);
         await loadLibraryData();
         if (wasCurrent) {
           engine.pause();
@@ -2067,11 +2178,17 @@ function bindEvents() {
       lyrics: $('#edit-lyrics').value
     };
     if (state.editCoverDraft === null) {
-      patch.coverDataUrl = null;
+      patch.hasCover = false;
+      patch.coverThumb = null;
       patch.accentColor = getFallbackPalette(`${patch.title}-${patch.artist}`).accent;
+      await setCover(state.editTargetTrackId, null);
+      state.coverCache.delete(state.editTargetTrackId);
     } else if (state.editCoverDraft && state.editCoverDraft.coverDataUrl) {
-      patch.coverDataUrl = state.editCoverDraft.coverDataUrl;
+      patch.hasCover = true;
+      patch.coverThumb = state.editCoverDraft.coverThumb || null;
       if (state.editCoverDraft.accentColor) patch.accentColor = state.editCoverDraft.accentColor;
+      await setCover(state.editTargetTrackId, state.editCoverDraft.coverDataUrl);
+      state.coverCache.delete(state.editTargetTrackId);
     }
 
     const updated = await updateTrackMeta(state.editTargetTrackId, patch);
@@ -2081,9 +2198,10 @@ function bindEvents() {
       const cur = getCurrentTrack();
       if (cur && cur.id === updated.id) {
         document.documentElement.style.setProperty('--track-accent', updated.accentColor || '#ff3b8d');
-        updateNowPlayingMeta(updated);
+        const fullUrl = await getFullCoverUrl(updated);
+        updateNowPlayingMeta(updated, fullUrl);
         renderLyricsView(updated);
-        engine._updateMediaSessionMetadata(updated);
+        engine.setArtwork(updated, fullUrl);
       }
       showToast('Đã lưu thông tin bài hát');
     }
@@ -2111,6 +2229,7 @@ function bindEvents() {
     if (ok) {
       engine.pause();
       await clearAllTracks();
+      state.coverCache.clear();
       state.queue = [];
       state.originalQueue = [];
       state.queueIndex = -1;
@@ -2122,6 +2241,15 @@ function bindEvents() {
 
   // Audio Engine Events
   engine.addEventListener('play', updatePlayStateUI);
+  engine.addEventListener('play', () => {
+    if ($('#now-playing-dialog').open && state.npMode === 'visualizer' && !state.vizAnimId) {
+      startVisualizerLoop();
+    }
+  });
+  engine.addEventListener('play-blocked', () => {
+    updatePlayStateUI();
+    showToast('Chạm nút Phát để bắt đầu nghe');
+  });
   engine.addEventListener('pause', () => {
     updatePlayStateUI();
     if (engine.currentTime > 0) setSetting('lastPosition', engine.currentTime).catch(() => {});
@@ -2230,6 +2358,7 @@ async function init() {
   syncSpeedAndABUI();
   syncSleepTimerUI();
   updateTransportButtons();
+  syncVolumeUI();
 
   await loadLibraryData();
 
@@ -2244,6 +2373,9 @@ async function init() {
     state.queueIndex = idx;
     await playAtQueueIndex(idx, { autoPlay: false, startAt: Number(lastPosition) || 0 });
   }
+
+  // Migrate covers from older databases in the background (non-blocking)
+  setTimeout(() => backfillThumbnails().catch(() => {}), 600);
 }
 
 init().catch((err) => {

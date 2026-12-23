@@ -1,4 +1,4 @@
-const CACHE_NAME = 'aura-music-shell-v2';
+﻿const CACHE_NAME = 'aura-music-shell-v4';
 const APP_SHELL = [
   './',
   './index.html',
@@ -16,10 +16,18 @@ const APP_SHELL = [
   './icons/icon-maskable-512.png'
 ];
 
+const STATIC_MEDIA_RE = /\.(png|svg|jpg|jpeg|webp|ico)$/i;
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(APP_SHELL))
+      .then((cache) => Promise.all(
+        APP_SHELL.map((url) =>
+          fetch(new Request(url, { cache: 'reload' }))
+            .then((res) => (res.ok ? cache.put(url, res) : undefined))
+            .catch(() => cache.add(url))
+        )
+      ))
       .then(() => self.skipWaiting())
   );
 });
@@ -43,36 +51,34 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Navigation requests: network-first with cache fallback so updates arrive promptly while staying 100% offline-capable
-  if (request.mode === 'navigate') {
+  // Binary icons/images: cache-first for instant loads and low battery use
+  if (STATIC_MEDIA_RE.test(url.pathname)) {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (response.ok) {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('./index.html', copy));
+      caches.match(request).then((cached) => {
+        if (cached) return cached;
+        return fetch(request).then((res) => {
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
           }
-          return response;
-        })
-        .catch(() => caches.match('./index.html'))
+          return res;
+        });
+      })
     );
     return;
   }
 
-  // Static app shell assets: stale-while-revalidate
+  // HTML, CSS, JS, manifest: network-first with cache fallback so updates stay version-matched online and load instantaneously offline
   event.respondWith(
-    caches.match(request).then((cached) => {
-      const networkFetch = fetch(request)
-        .then((response) => {
-          if (response.ok) {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-          }
-          return response;
-        })
-        .catch(() => cached);
-
-      return cached || networkFetch;
-    })
+    fetch(request)
+      .then((response) => {
+        if (response.ok) {
+          const copy = response.clone();
+          const cacheKey = request.mode === 'navigate' ? './index.html' : request;
+          caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
+        }
+        return response;
+      })
+      .catch(() => caches.match(request.mode === 'navigate' ? './index.html' : request))
   );
 });

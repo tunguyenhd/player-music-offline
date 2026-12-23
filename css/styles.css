@@ -265,7 +265,7 @@ button {
 
 .view-title {
   margin: 0;
-  font-size: 1.55rem;
+  font-size: clamp(1.2rem, 4.4vw, 1.55rem);
   font-weight: 750;
   letter-spacing: -0.025em;
   white-space: nowrap;
@@ -1459,7 +1459,9 @@ dialog::backdrop {
 }
 
 .np-art-frame {
-  width: min(70vw, 286px, 34dvh);
+  width: auto;
+  height: min(68vw, 286px, 34dvh, 100%);
+  max-width: 100%;
   max-height: 100%;
   aspect-ratio: 1;
   border-radius: 24px;
@@ -1516,6 +1518,7 @@ dialog::backdrop {
   flex: 1;
   width: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 28px 8px;
   display: flex;
   flex-direction: column;
@@ -1525,6 +1528,7 @@ dialog::backdrop {
 }
 
 .lyric-line {
+  max-width: 96%;
   border: 0;
   background: transparent;
   text-align: left;
@@ -2318,5 +2322,281 @@ body.has-mini-player .toast {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+
+/* ==========================================================================
+   iPhone responsive & performance refinements
+   ========================================================================== */
+
+/* Older iOS (< 15.4) without dvh support */
+.app-shell {
+  height: 100vh;
+  height: 100dvh;
+}
+
+.np-dialog {
+  height: 100vh;
+  max-height: 100vh;
+  height: 100dvh;
+  max-height: 100dvh;
+}
+
+.sheet-dialog {
+  max-height: 85vh;
+  max-height: 85dvh;
+}
+
+/* Native-app feel: no text selection / callouts on UI chrome */
+body {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+input,
+textarea,
+.lyric-line.is-plain {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* iOS Safari zooms the page when focusing inputs below 16px */
+.search-box input[type="search"],
+.inline-form input,
+.form-field input,
+.form-field textarea,
+.sort-select {
+  font-size: 16px;
+}
+
+.search-box input[type="search"] {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+/* Prevent "sticky" hover states after taps on touch screens */
+@media (hover: none) {
+  .icon-btn:hover,
+  .track-item:hover {
+    background: transparent;
+  }
+  .btn--surface:hover,
+  .album-card:hover,
+  .action-menu-item:hover {
+    background: var(--surface);
+  }
+  .action-menu-item--danger:hover {
+    background: rgba(239, 68, 68, 0.1);
+  }
+  .track-item.is-current:hover {
+    background: rgba(255, 59, 141, 0.14);
+    background: color-mix(in srgb, var(--track-accent) 14%, var(--surface));
+  }
+  .dock-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+}
+
+/* Fallbacks for iOS < 16.2 without color-mix() */
+.track-item.is-current {
+  background: rgba(255, 59, 141, 0.14);
+  background: color-mix(in srgb, var(--track-accent) 14%, var(--surface));
+}
+
+/* Skip layout/paint work for off-screen rows in long libraries */
+.track-list > .track-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 66px;
+}
+
+/* Mini progress uses a compositor-only transform instead of width */
+.mini-progress-fill {
+  width: 100%;
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform 0.25s linear;
+  will-change: transform;
+}
+
+/* Cheaper blurred backdrop (fed with a small thumbnail) */
+.np-backdrop-art {
+  inset: -60px;
+  transform: none;
+  filter: blur(40px) saturate(140%) brightness(0.45);
+}
+
+/* Now Playing: respect landscape safe areas */
+.np-container {
+  padding-left: calc(20px + var(--safe-left));
+  padding-right: calc(20px + var(--safe-right));
+}
+
+/* Transport row must fit 375px-wide iPhones (SE / mini / 13 mini) */
+.np-transport {
+  gap: 0;
+}
+
+.np-sec-btn,
+.np-skip-btn {
+  min-inline-size: 40px;
+}
+
+/* iOS ignores audio.volume — show a hint instead of a dead slider */
+.np-volume-hint {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-block-size: 32px;
+  font-size: 0.78rem;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+/* Hide fixed bottom chrome while the on-screen keyboard is open */
+body.kb-open .tab-bar,
+body.kb-open .mini-player {
+  display: none;
+}
+
+/* Short iPhones: SE 2/3 (667px), landscape-ish heights */
+@media (max-height: 720px) and (orientation: portrait) {
+  .np-container {
+    gap: 6px;
+  }
+  .np-mode-btn {
+    min-block-size: 28px;
+  }
+  .np-play-btn {
+    width: 60px;
+    height: 60px;
+  }
+  .np-title {
+    font-size: 1.18rem;
+  }
+  .dock-btn {
+    min-block-size: 44px;
+    gap: 2px;
+  }
+  .np-art-frame {
+    width: auto;
+    height: min(62vw, 29dvh, 100%);
+    border-radius: 20px;
+  }
+}
+
+/* Very narrow widths */
+@media (max-width: 380px) {
+  .header-actions .chip-btn--subtle span {
+    display: none;
+  }
+  .app-header .chip-btn {
+    padding: 0 11px;
+  }
+  .view-title {
+    font-size: 1.28rem;
+  }
+  .smart-grid {
+    gap: 8px;
+  }
+  .smart-card {
+    padding: 12px 10px;
+  }
+  .np-container {
+    padding-left: calc(14px + var(--safe-left));
+    padding-right: calc(14px + var(--safe-right));
+  }
+  .np-sec-btn,
+  .np-skip-btn {
+    min-inline-size: 36px;
+  }
+  .np-main-btn {
+    min-inline-size: 40px;
+  }
+}
+
+/* Landscape iPhone: two-column Now Playing */
+@media (orientation: landscape) and (max-height: 540px) {
+  .np-container {
+    display: grid;
+    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+    grid-template-rows: auto auto auto auto auto auto auto;
+    align-content: center;
+    column-gap: 28px;
+    row-gap: 4px;
+    max-width: 920px;
+    overflow: hidden;
+    padding-top: max(6px, var(--safe-top));
+    padding-bottom: max(6px, var(--safe-bottom));
+  }
+  .np-top-bar {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+  .np-mode-pills {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .np-stage {
+    grid-column: 1;
+    grid-row: 3 / 8;
+    min-height: 0;
+    height: 100%;
+  }
+  .np-meta-row { grid-column: 2; grid-row: 2; }
+  .np-badges { grid-column: 2; grid-row: 3; }
+  .np-seek-area { grid-column: 2; grid-row: 4; }
+  .np-transport { grid-column: 2; grid-row: 5; }
+  .np-volume-row,
+  .np-volume-hint { grid-column: 2; grid-row: 6; }
+  .np-dock { grid-column: 2; grid-row: 7; }
+
+  .np-art-frame {
+    width: auto;
+    height: min(34vw, 52dvh, 100%);
+    border-radius: 18px;
+  }
+  .np-play-btn {
+    width: 52px;
+    height: 52px;
+  }
+  .dock-btn {
+    min-block-size: 38px;
+    flex-direction: row;
+    gap: 6px;
+  }
+  .np-viz-panel {
+    gap: 6px;
+  }
+  .visualizer-canvas {
+    width: 100%;
+    height: 100%;
+    max-height: 48dvh;
+  }
+  .viz-dsp-hint {
+    font-size: 0.72rem;
+  }
+  .lyric-line {
+    font-size: 0.98rem;
+  }
+
+  .sheet-dialog {
+    max-height: 92dvh;
+  }
+  .sheet-dialog--tall {
+    height: 92dvh;
+  }
+}
+
+/* Users who prefer less transparency: skip expensive backdrop blur */
+@media (prefers-reduced-transparency: reduce) {
+  .app-header,
+  .tab-bar,
+  .mini-player {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: var(--bg-elevated);
   }
 }

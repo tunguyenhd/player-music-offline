@@ -16,6 +16,11 @@
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
   <link rel="manifest" href="./manifest.webmanifest">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="modulepreload" href="./js/app.js">
+  <link rel="modulepreload" href="./js/db.js">
+  <link rel="modulepreload" href="./js/metadata.js">
+  <link rel="modulepreload" href="./js/audio-engine.js">
 
   <title>Aura Music — Nghe Nhạc Offline</title>
   <link rel="stylesheet" href="./css/styles.css">
@@ -556,6 +561,10 @@
         <input id="np-volume" type="range" class="range-slider range-slider--vol" min="0" max="1" step="0.01" value="1" aria-valuetext="100%">
         <span id="np-volume-pct" class="np-volume-pct">100%</span>
       </div>
+      <p id="np-volume-hint" class="np-volume-hint" hidden>
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+        <span>Dùng nút âm lượng bên cạnh iPhone để chỉnh âm lượng</span>
+      </p>
 
       <!-- Bottom Utility Dock -->
       <div class="np-dock">

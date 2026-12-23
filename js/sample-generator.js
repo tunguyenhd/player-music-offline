@@ -76,7 +76,18 @@ function renderArtworkDataUrl(title, subtitle, c1, c2, c3) {
   ctx.font = '500 22px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
   ctx.fillText(subtitle, 256, 468);
 
-  return canvas.toDataURL('image/jpeg', 0.88);
+  return {
+    full: canvas.toDataURL('image/jpeg', 0.88),
+    thumb: (() => {
+      const t = document.createElement('canvas');
+      t.width = 144;
+      t.height = 144;
+      const tctx = t.getContext('2d');
+      tctx.imageSmoothingQuality = 'high';
+      tctx.drawImage(canvas, 0, 0, 144, 144);
+      return t.toDataURL('image/jpeg', 0.78);
+    })()
+  };
 }
 
 function synthAmbientTrack({ durationSec, chords, melody, bpm, bassGain, shimmer }) {
@@ -139,6 +150,8 @@ function synthAmbientTrack({ durationSec, chords, melody, bpm, bassGain, shimmer
 }
 
 export function generateDemoTracks() {
+  const art1 = renderArtworkDataUrl('Ánh Sáng Đêm', 'Aura Synth Studio', '#1d103a', '#7c1d6f', '#1c4d8a');
+  const art2 = renderArtworkDataUrl('Sóng Biển Chiều', 'Aura Synth Studio', '#0b2239', '#0e6a85', '#2a225c');
   const track1Buffer = synthAmbientTrack({
     durationSec: 28,
     bpm: 86,
@@ -184,7 +197,9 @@ export function generateDemoTracks() {
         lastPlayedAt: null,
         isFavorite: true,
         accentColor: '#ff3b8d',
-        coverDataUrl: renderArtworkDataUrl('Ánh Sáng Đêm', 'Aura Synth Studio', '#1d103a', '#7c1d6f', '#1c4d8a'),
+        coverDataUrl: art1.full,
+        coverThumb: art1.thumb,
+        hasCover: true,
         lyrics: [
           '[00:00.50] Chào mừng bạn đến với Aura Music',
           '[00:04.20] Nhấn nút Thêm Nhạc để chọn file MP3, M4A, FLAC từ iPhone',
@@ -212,7 +227,9 @@ export function generateDemoTracks() {
         lastPlayedAt: null,
         isFavorite: false,
         accentColor: '#38bdf8',
-        coverDataUrl: renderArtworkDataUrl('Sóng Biển Chiều', 'Aura Synth Studio', '#0b2239', '#0e6a85', '#2a225c'),
+        coverDataUrl: art2.full,
+        coverThumb: art2.thumb,
+        hasCover: true,
         lyrics: [
           '[00:00.50] Giai điệu thư giãn thử nghiệm sóng nhạc trực tiếp',
           '[00:05.00] Bạn có thể tạo Playlist, đánh dấu Yêu thích hoặc lặp đoạn A-B',

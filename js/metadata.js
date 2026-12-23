@@ -349,7 +349,7 @@ export function parseFileNameMeta(fileName) {
 }
 
 export async function processCoverImage(blob) {
-  if (!blob) return { coverDataUrl: null, accentColor: null };
+  if (!blob) return { coverDataUrl: null, coverThumb: null, accentColor: null };
   const url = URL.createObjectURL(blob);
   try {
     const img = await new Promise((resolve, reject) => {
@@ -402,11 +402,40 @@ export async function processCoverImage(blob) {
     }
 
     const coverDataUrl = canvas.toDataURL('image/jpeg', 0.84);
-    return { coverDataUrl, accentColor };
+    const coverThumb = renderThumb(img);
+    return { coverDataUrl, coverThumb, accentColor };
   } catch {
-    return { coverDataUrl: null, accentColor: null };
+    return { coverDataUrl: null, coverThumb: null, accentColor: null };
   } finally {
     URL.revokeObjectURL(url);
+  }
+}
+
+// Small (144px) JPEG thumbnail for list rows / mini player: ~5-8 KB instead of ~60 KB
+const THUMB_SIZE = 144;
+
+function renderThumb(img) {
+  const canvas = document.createElement('canvas');
+  canvas.width = THUMB_SIZE;
+  canvas.height = THUMB_SIZE;
+  const ctx = canvas.getContext('2d');
+  const sw = img.naturalWidth || img.width || THUMB_SIZE;
+  const sh = img.naturalHeight || img.height || THUMB_SIZE;
+  const side = Math.min(sw, sh);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, (sw - side) / 2, (sh - side) / 2, side, side, 0, 0, THUMB_SIZE, THUMB_SIZE);
+  return canvas.toDataURL('image/jpeg', 0.78);
+}
+
+export async function makeThumbFromDataUrl(dataUrl) {
+  if (!dataUrl) return null;
+  try {
+    const img = new Image();
+    img.src = dataUrl;
+    await img.decode();
+    return renderThumb(img);
+  } catch {
+    return null;
   }
 }
 
@@ -443,7 +472,7 @@ export async function extractTrackMetadata(file, arrayBuffer) {
   const year = tags.year || '';
   const lyrics = tags.lyrics || '';
 
-  const [{ coverDataUrl, accentColor }, duration] = await Promise.all([
+  const [{ coverDataUrl, coverThumb, accentColor }, duration] = await Promise.all([
     processCoverImage(tags.coverBlob),
     extractAudioDuration(file)
   ]);
@@ -458,6 +487,7 @@ export async function extractTrackMetadata(file, arrayBuffer) {
     lyrics,
     duration,
     coverDataUrl,
+    coverThumb,
     accentColor: accentColor || palette.accent
   };
 }
