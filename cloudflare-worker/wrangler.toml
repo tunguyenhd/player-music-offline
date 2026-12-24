@@ -1,0 +1,16 @@
+name = "aura-music-worker"
+main = "src/worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Đặt đúng domain GitHub Pages của bạn (hoặc nhiều domain cách nhau dấu phẩy)
+ALLOWED_ORIGIN = "https://tunguyenhd.github.io,http://localhost:4173"
+# Chọn 1 trong 3 chế độ: "cobalt" | "rapidapi" | "custom"
+UPSTREAM_MODE = "cobalt"
+# Chỉ điền khi UPSTREAM_MODE = "rapidapi" (ví dụ: "youtube-mp36.p.rapidapi.com")
+UPSTREAM_RAPIDAPI_HOST = ""
+
+# Các biến nhạy cảm KHÔNG ghi ở đây — hãy thêm bằng `wrangler secret put` hoặc trên Cloudflare Dashboard:
+# - API_PIN          : Mã PIN bảo vệ riêng của bạn (trùng với ô Mã bảo vệ trong Aura Music)
+# - UPSTREAM_API_URL : Endpoint API trích xuất bạn sử dụng
+# - UPSTREAM_API_KEY : API Key của nhà cung cấp upstream (nếu yêu cầu)

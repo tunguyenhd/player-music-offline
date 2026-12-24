@@ -25,9 +25,8 @@ import {
   formatBytes
 } from './metadata.js';
 import { AudioEngine, EQ_BANDS, EQ_PRESETS } from './audio-engine.js';
-// sample-generator.js is loaded lazily (only when the user asks for demo tracks)
 
-const APP_VERSION = '1.9.1';
+const APP_VERSION = '1.9.5';
 
 // Safe ID generator (works on both HTTPS and HTTP LAN IPs on iOS Safari)
 function makeId(prefix = 'trk') {
@@ -86,6 +85,7 @@ const state = {
   coverCache: new Map(), // trackId -> full-size cover dataURL (small LRU)
   preloadedNext: null, // { id, objectUrl, coverUrl } fallback when SW controller isn't active yet
   swAudioReady: false, // confirmed via PING_AUDIO_STREAM handshake with SW v8+
+  dspEnabled: false, // Persisted EQ/DSP toggle state (auto-engages on first play gesture after reopen)
 
   // Save path & Download from link FE state
   saveMode: 'files-share', // 'files-share' | 'browser-downloads' | 'custom-folder'
@@ -299,6 +299,51 @@ function initIOSViewportAndFeatures() {
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', syncViewport);
   }
+
+  // Lock pinch-to-zoom & prevent iOS WebKit rubber-band bounce when dragging on fixed UI chrome
+  // (header, bottom nav, mini-player, dialog headers) while keeping native smooth scroll in lists/sheets.
+  for (const evt of ['gesturestart', 'gesturechange', 'gestureend']) {
+    document.addEventListener(evt, (e) => e.preventDefault(), { passive: false });
+  }
+
+  let lastTouchY = 0;
+  document.addEventListener('touchstart', (e) => {
+    if (e.touches.length === 1) {
+      lastTouchY = e.touches[0].clientY;
+    }
+  }, { passive: true });
+
+  document.addEventListener('touchmove', (e) => {
+    // Block multi-touch pinch zoom on iOS Safari / Standalone PWA
+    if (e.touches.length > 1) {
+      e.preventDefault();
+      return;
+    }
+    // Keep range sliders and multiline textareas natively draggable/scrollable
+    if (e.target.closest('input[type="range"], textarea')) return;
+
+    const scroller = e.target.closest('.app-main, .sheet-body, .lyrics-scroll');
+    if (!scroller) {
+      // Touch on fixed chrome (.app-header, .tab-bar, .mini-player, .np-top-bar, .sheet-header, etc.)
+      e.preventDefault();
+      return;
+    }
+
+    const canScroll = scroller.scrollHeight > scroller.clientHeight + 1;
+    if (!canScroll) {
+      e.preventDefault();
+      return;
+    }
+
+    const curY = e.touches[0].clientY;
+    const dy = curY - lastTouchY;
+    lastTouchY = curY;
+    const atTop = scroller.scrollTop <= 0;
+    const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
+    if ((atTop && dy > 0) || (atBottom && dy < 0)) {
+      e.preventDefault();
+    }
+  }, { passive: false });
 }
 
 function updateVersionUI(swVersion = null) {
@@ -565,22 +610,6 @@ function guessMimeType(fileName) {
   return map[ext] || 'audio/mpeg';
 }
 
-async function importDemoTracks() {
-  engine.unlock(); // still inside the tap gesture
-  showToast('Đang tạo nhạc mẫu...');
-  const { generateDemoTracks } = await import('./sample-generator.js');
-  const demos = generateDemoTracks();
-  for (const item of demos) {
-    const { coverDataUrl, ...meta } = item.meta;
-    await addTrack(meta, item.buffer, meta.mimeType, coverDataUrl);
-  }
-  await loadLibraryData();
-  showToast('Đã thêm 2 bài nhạc mẫu kèm lời karaoke!');
-  const ids = state.tracks.map((t) => t.id);
-  const idx = ids.indexOf(demos[0].meta.id);
-  await startQueue(ids, idx >= 0 ? idx : 0, 'Thư viện', { autoPlay: true });
-}
-
 // Queue & Playback Control
 function shuffleArray(arr) {
   const copy = [...arr];
@@ -669,8 +698,19 @@ async function preloadNextTrack() {
   };
 }
 
+function ensureSavedDspActive() {
+  if (state.dspEnabled && !engine.dspActive) {
+    engine.enableDSP();
+    syncEqualizerUI();
+    syncVolumeUI();
+  }
+}
+
 async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
-  if (autoPlay) engine.unlock();
+  if (autoPlay) {
+    engine.unlock();
+    ensureSavedDspActive();
+  }
   if (index < 0 || index >= state.queue.length) return;
   state.queueIndex = index;
   const track = getCurrentTrack();
@@ -1282,7 +1322,7 @@ function updateNowPlayingBadges() {
     const bStr = engine.loopB !== null ? formatTime(engine.loopB) : '...';
     badges.push(`Lặp A–B: ${aStr} → ${bStr}`);
   }
-  if (engine.dspActive && engine.eqGains.some((g) => g !== 0)) {
+  if ((engine.dspActive || state.dspEnabled) && engine.eqGains.some((g) => g !== 0)) {
     const label = EQ_PRESETS[engine.eqPreset]?.label || 'Tùy chỉnh';
     badges.push(`EQ: ${label}`);
   }
@@ -1387,8 +1427,9 @@ function buildEqualizerUI() {
 }
 
 function syncEqualizerUI() {
-  $('#dsp-toggle-settings').checked = engine.dspActive;
-  $('#dsp-toggle-eq').checked = engine.dspActive;
+  const dspOn = Boolean(engine.dspActive || state.dspEnabled);
+  $('#dsp-toggle-settings').checked = dspOn;
+  $('#dsp-toggle-eq').checked = dspOn;
 
   for (const btn of $$('[data-eq-preset]')) {
     btn.classList.toggle('is-active', btn.dataset.eqPreset === engine.eqPreset);
@@ -1407,10 +1448,10 @@ function syncEqualizerUI() {
     }
   });
 
-  const eqActive = engine.dspActive && engine.eqGains.some((g) => g !== 0);
+  const eqActive = dspOn && engine.eqGains.some((g) => g !== 0);
   $('#btn-dock-eq').classList.toggle('is-active', eqActive);
   const presetName = EQ_PRESETS[engine.eqPreset]?.label || 'Tùy chỉnh';
-  $('#settings-eq-summary').textContent = engine.dspActive
+  $('#settings-eq-summary').textContent = dspOn
     ? `Đang bật • Chế độ: ${presetName}`
     : `Chế độ: ${presetName} (DSP đang tắt)`;
   updateNowPlayingBadges();
@@ -1747,7 +1788,7 @@ function renderDownloadHistory() {
   const clearBtn = $('#btn-clear-dl-history');
   if (!state.dlHistory.length) {
     clearBtn.hidden = true;
-    listEl.innerHTML = `<li class="empty-state"><p>Chưa có tệp nào được tải xuống. Dán link YouTube ở trên hoặc nhấn <strong>Thử lưu tệp</strong> để kiểm tra lưu về ứng dụng Tệp.</p></li>`;
+    listEl.innerHTML = `<li class="empty-state"><p>Chưa có tệp nào được tải xuống. Dán link YouTube ở trên để tải nhạc và lưu về ứng dụng Tệp.</p></li>`;
     return;
   }
 
@@ -2047,47 +2088,6 @@ async function startLinkDownload(rawUrl) {
   }
 }
 
-async function testDemoFileSave() {
-  setDlStatus({ visible: true, text: 'Đang tạo tệp nhạc mẫu để kiểm tra lưu...', pct: 45, ready: false });
-  const { generateDemoTracks } = await import('./sample-generator.js');
-  const demo = generateDemoTracks()[0];
-  const blob = new Blob([demo.buffer], { type: 'audio/wav' });
-  const filename = buildTargetFilename({
-    title: demo.meta.title,
-    artist: demo.meta.artist,
-    originalName: demo.meta.fileName,
-    ext: 'wav'
-  });
-
-  state.pendingDownloadedFile = {
-    blob,
-    filename,
-    title: demo.meta.title,
-    artist: demo.meta.artist,
-    mimeType: 'audio/wav'
-  };
-
-  const result = await saveBlobToDevice(blob, filename);
-  setDlStatus({
-    visible: true,
-    text: result.saved ? `Đã xuất mẫu: ${filename}` : `Sẵn sàng lưu mẫu: ${filename}`,
-    pct: 100,
-    ready: true
-  });
-
-  pushDownloadHistory({
-    id: makeId('dl'),
-    url: '',
-    title: demo.meta.title,
-    filename,
-    format: 'demo-wav',
-    formatLabel: 'Demo WAV',
-    size: blob.size,
-    dest: result.dest || getSaveDestinationLabel(),
-    date: Date.now()
-  });
-}
-
 // Bind All Event Listeners
 function bindEvents() {
   // File inputs
@@ -2107,10 +2107,6 @@ function bindEvents() {
 
   $('#file-input').addEventListener('change', (e) => importFiles(e.target.files));
   $('#file-input-any').addEventListener('change', (e) => importFiles(e.target.files));
-
-  // Demo Tracks
-  $('#btn-load-demo').addEventListener('click', importDemoTracks);
-  $('#btn-settings-demo').addEventListener('click', importDemoTracks);
 
   // Drag & Drop on Desktop
   let dragDepth = 0;
@@ -2497,7 +2493,10 @@ function bindEvents() {
     }
   }, { passive: true });
 
-  $('#btn-mini-play').addEventListener('click', () => engine.togglePlay());
+  $('#btn-mini-play').addEventListener('click', () => {
+    ensureSavedDspActive();
+    engine.togglePlay();
+  });
   $('#btn-mini-next').addEventListener('click', () => nextTrack(false));
 
   // Now Playing Controls
@@ -2513,7 +2512,10 @@ function bindEvents() {
     if (cur) toggleFavorite(cur.id);
   });
 
-  $('#btn-play-pause').addEventListener('click', () => engine.togglePlay());
+  $('#btn-play-pause').addEventListener('click', () => {
+    ensureSavedDspActive();
+    engine.togglePlay();
+  });
   $('#btn-next').addEventListener('click', () => nextTrack(false));
   $('#btn-prev').addEventListener('click', () => prevTrack());
   $('#btn-back-15').addEventListener('click', () => engine.seekBy(-15));
@@ -2638,15 +2640,21 @@ function bindEvents() {
     if (checked) {
       const ok = engine.enableDSP();
       if (ok) {
+        state.dspEnabled = true;
+        setSetting('dspEnabled', true).catch(() => {});
         showToast(isIOSDevice()
-          ? 'Đã bật EQ (trên iPhone tắt DSP để phát nền khi khóa máy ổn định nhất)'
-          : 'Đã bật bộ xử lý Equalizer 5 băng tần');
+          ? 'Đã bật và lưu trạng thái EQ (tắt DSP nếu muốn phát nền khóa máy ổn định nhất)'
+          : 'Đã bật và lưu trạng thái Equalizer 5 băng tần');
       } else {
+        state.dspEnabled = false;
+        setSetting('dspEnabled', false).catch(() => {});
         showToast('Trình duyệt không hỗ trợ Web Audio DSP');
       }
     } else {
+      state.dspEnabled = false;
+      setSetting('dspEnabled', false).catch(() => {});
       engine.disableDSP();
-      showToast('Đã ngắt hoàn toàn DSP — chế độ phát nền iPhone ổn định nhất');
+      showToast('Đã tắt hoàn toàn DSP — chế độ phát nền iPhone ổn định nhất');
     }
     syncEqualizerUI();
     syncVolumeUI();
@@ -2658,9 +2666,14 @@ function bindEvents() {
     const btn = e.target.closest('[data-eq-preset]');
     if (!btn) return;
     engine.applyEqPreset(btn.dataset.eqPreset, true);
+    if (engine.dspActive) {
+      state.dspEnabled = true;
+      setSetting('dspEnabled', true).catch(() => {});
+    }
     setSetting('eqPreset', engine.eqPreset).catch(() => {});
     setSetting('eqGains', engine.eqGains).catch(() => {});
     syncEqualizerUI();
+    syncVolumeUI();
   });
 
   $('#eq-bands').addEventListener('input', (e) => {
@@ -2669,9 +2682,14 @@ function bindEvents() {
     const idx = Number(slider.dataset.eqIndex);
     const val = Number(slider.value);
     engine.setEqBand(idx, val, true);
+    if (engine.dspActive) {
+      state.dspEnabled = true;
+      setSetting('dspEnabled', true).catch(() => {});
+    }
     setSetting('eqPreset', 'custom').catch(() => {});
     setSetting('eqGains', engine.eqGains).catch(() => {});
     syncEqualizerUI();
+    syncVolumeUI();
   });
 
   $('#btn-eq-reset').addEventListener('click', () => {
@@ -2683,6 +2701,14 @@ function bindEvents() {
   });
 
   // Sleep Timer Events
+  const formatSleepDurationText = (totalMinutes) => {
+    const h = Math.floor(totalMinutes / 60);
+    const m = totalMinutes % 60;
+    if (h > 0 && m > 0) return `${h} giờ ${m} phút`;
+    if (h > 0) return `${h} giờ`;
+    return `${m} phút`;
+  };
+
   $('#sleep-dialog').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-sleep-min]');
     if (!btn) return;
@@ -2690,7 +2716,23 @@ function bindEvents() {
     engine.setSleepTimerMinutes(mins);
     syncSleepTimerUI();
     $('#sleep-dialog').close();
-    showToast(`Đã hẹn giờ tắt nhạc sau ${mins} phút`);
+    showToast(`Đã hẹn giờ tắt nhạc sau ${formatSleepDurationText(mins)}`);
+  });
+
+  $('#sleep-custom-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const h = Math.max(0, Math.min(23, parseInt($('#sleep-custom-hours').value, 10) || 0));
+    const m = Math.max(0, Math.min(999, parseInt($('#sleep-custom-minutes').value, 10) || 0));
+    const totalMinutes = Math.min(1440, h * 60 + m);
+    if (totalMinutes <= 0) {
+      showToast('Vui lòng nhập thời gian lớn hơn 0 phút');
+      return;
+    }
+    setSetting('sleepCustomMinutes', totalMinutes).catch(() => {});
+    engine.setSleepTimerMinutes(totalMinutes);
+    syncSleepTimerUI();
+    $('#sleep-dialog').close();
+    showToast(`Đã hẹn giờ tắt nhạc sau ${formatSleepDurationText(totalMinutes)}`);
   });
   $('#btn-sleep-eot').addEventListener('click', () => {
     engine.setSleepTimerEndOfTrack();
@@ -3082,8 +3124,6 @@ function bindEvents() {
     startLinkDownload(dlUrlInput.value);
   });
 
-  $('#btn-dl-demo-file').addEventListener('click', testDemoFileSave);
-
   $('#btn-dl-save-now').addEventListener('click', () => {
     if (!state.pendingDownloadedFile) return;
     saveBlobToDevice(state.pendingDownloadedFile.blob, state.pendingDownloadedFile.filename);
@@ -3164,7 +3204,10 @@ function bindEvents() {
   });
 
   // Audio Engine Events
-  engine.addEventListener('play', updatePlayStateUI);
+  engine.addEventListener('play', () => {
+    ensureSavedDspActive();
+    updatePlayStateUI();
+  });
   engine.addEventListener('play-blocked', () => {
     updatePlayStateUI();
     showToast('Chạm nút Phát để bắt đầu nghe');
@@ -3252,6 +3295,8 @@ async function init() {
     savedVol,
     savedEqPreset,
     savedEqGains,
+    savedDspEnabled,
+    savedSleepCustomMin,
     lastTrackId,
     lastPosition,
     lastQueueIds,
@@ -3272,6 +3317,8 @@ async function init() {
     getSetting('volume', 1),
     getSetting('eqPreset', 'flat'),
     getSetting('eqGains', [0, 0, 0, 0, 0]),
+    getSetting('dspEnabled', false),
+    getSetting('sleepCustomMinutes', 20),
     getSetting('lastTrackId', null),
     getSetting('lastPosition', 0),
     getSetting('lastQueueIds', []),
@@ -3305,6 +3352,11 @@ async function init() {
     engine.eqGains = savedEqGains;
     engine.eqPreset = savedEqPreset || 'flat';
   }
+  state.dspEnabled = Boolean(savedDspEnabled);
+
+  const customMin = Number(savedSleepCustomMin) > 0 ? Math.min(1440, Math.round(Number(savedSleepCustomMin))) : 20;
+  $('#sleep-custom-hours').value = String(Math.floor(customMin / 60));
+  $('#sleep-custom-minutes').value = String(customMin % 60);
 
   // Sync sliders initial CSS variables
   $('#np-volume').value = engine.baseVolume;

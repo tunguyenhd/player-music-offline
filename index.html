@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#090a12">
   <meta name="description" content="Aura Music — Trình phát nhạc PWA cho iPhone, chọn tệp nhạc trực tiếp, lưu trữ offline, Equalizer 5 băng tần, lời bài hát đồng bộ và điều khiển màn hình khóa.">
@@ -177,14 +177,6 @@
               </svg>
               <span>Chọn tệp nhạc từ máy</span>
             </button>
-            <button type="button" id="btn-load-demo" class="btn btn--surface btn--lg">
-              <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M9 18V5l12-2v13"/>
-                <circle cx="6" cy="18" r="3"/>
-                <circle cx="18" cy="16" r="3"/>
-              </svg>
-              <span>Thử 2 bài nhạc mẫu (Offline)</span>
-            </button>
           </div>
           <p class="empty-formats">Hỗ trợ MP3 • M4A • FLAC • WAV • AAC • OGG • lời bài hát .LRC</p>
         </div>
@@ -266,7 +258,7 @@
           <div class="install-banner-content">
             <div>
               <p class="install-banner-title">Chưa cấu hình URL Backend / Worker</p>
-              <p class="install-banner-sub">Thiết lập đường dẫn API trong Cài đặt để tải trực tiếp từ link YouTube, hoặc dùng nút tải mẫu để thử lưu về Tệp ngay.</p>
+              <p class="install-banner-sub">Thiết lập đường dẫn API trong Cài đặt để tải trực tiếp từ link YouTube và lưu về Tệp.</p>
             </div>
           </div>
           <div class="install-banner-actions">
@@ -326,9 +318,6 @@
                   <path d="M5 19h14"/>
                 </svg>
                 <span>Tải về Tệp</span>
-              </button>
-              <button type="button" id="btn-dl-demo-file" class="btn btn--surface btn--lg" title="Tải tệp nhạc mẫu về Tệp để kiểm tra đường dẫn lưu">
-                Thử lưu tệp
               </button>
             </div>
           </form>
@@ -490,13 +479,6 @@
               </div>
               <button type="button" id="btn-settings-import-any" class="btn btn--surface btn--sm">Mở tất cả</button>
             </div>
-            <div class="setting-row">
-              <div>
-                <p class="setting-title">Thêm 2 bài nhạc mẫu (Offline)</p>
-                <p class="setting-desc">Tạo nhanh nhạc demo có sẵn lời karaoke để thử app</p>
-              </div>
-              <button type="button" id="btn-settings-demo" class="btn btn--surface btn--sm">Tạo mẫu</button>
-            </div>
             <div class="setting-row setting-row--stack">
               <div class="storage-header">
                 <p class="setting-title">Dung lượng đã lưu trên máy</p>
@@ -520,7 +502,7 @@
           <div class="settings-card">
             <div class="setting-row">
               <div>
-                <p class="setting-title">Aura Music <span id="app-version-badge" class="accent-pill">v1.9.1</span></p>
+                <p class="setting-title">Aura Music <span id="app-version-badge" class="accent-pill">v1.9.5</span></p>
                 <p id="sw-version-text" class="setting-desc">Service Worker: đang kiểm tra...</p>
               </div>
               <button type="button" id="btn-check-update" class="btn btn--surface btn--sm">Cập nhật</button>
@@ -819,6 +801,24 @@
         <button type="button" class="btn btn--surface" data-sleep-min="45">45 phút</button>
         <button type="button" class="btn btn--surface" data-sleep-min="60">60 phút</button>
       </div>
+
+      <hr class="sheet-divider">
+
+      <form id="sleep-custom-form" class="sleep-custom-form">
+        <span class="setting-title">Tùy chỉnh thời gian</span>
+        <div class="sleep-custom-inputs">
+          <div class="form-field">
+            <label for="sleep-custom-hours">Giờ</label>
+            <input id="sleep-custom-hours" type="number" inputmode="numeric" min="0" max="23" value="0">
+          </div>
+          <div class="form-field">
+            <label for="sleep-custom-minutes">Phút</label>
+            <input id="sleep-custom-minutes" type="number" inputmode="numeric" min="0" max="999" value="20" placeholder="vd: 25">
+          </div>
+        </div>
+        <button type="submit" class="btn btn--accent btn--full">Đặt hẹn giờ tùy chỉnh</button>
+      </form>
+
       <button type="button" id="btn-sleep-eot" class="btn btn--surface btn--full sleep-eot-btn">Tắt khi hết bài đang phát</button>
       <p class="sheet-note">Âm lượng sẽ tự động nhỏ dần êm ái trong 5 giây cuối trước khi dừng.</p>
     </div>

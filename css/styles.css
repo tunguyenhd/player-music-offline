@@ -130,11 +130,17 @@
 html {
   margin: 0;
   padding: 0;
+  width: 100%;
   height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  touch-action: manipulation;
   background-color: var(--bg);
 }
 
 body {
+  position: fixed;
+  inset: 0;
   margin: 0;
   padding: 0;
   width: 100%;
@@ -143,6 +149,7 @@ body {
   background-color: var(--bg);
   color: var(--text);
   overscroll-behavior: none;
+  touch-action: manipulation;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -153,6 +160,7 @@ select,
 textarea {
   font: inherit;
   color: inherit;
+  margin: 0;
 }
 
 button {
@@ -269,6 +277,7 @@ button {
   backdrop-filter: blur(22px) saturate(160%);
   -webkit-backdrop-filter: blur(22px) saturate(160%);
   border-bottom: 1px solid var(--border);
+  touch-action: none;
   z-index: 10;
   flex-shrink: 0;
 }
@@ -303,6 +312,8 @@ button {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
   -webkit-overflow-scrolling: touch;
   padding: 14px calc(16px + var(--safe-right)) 24px calc(16px + var(--safe-left));
 }
@@ -548,7 +559,7 @@ progress::-webkit-progress-value {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 0 8px 0 13px;
-  min-block-size: 44px;
+  min-block-size: 46px;
 }
 
 .search-box:focus-within {
@@ -565,9 +576,10 @@ progress::-webkit-progress-value {
   min-width: 0;
   background: transparent;
   border: 0;
-  padding: 10px 8px;
+  padding: 11px 8px;
   outline: none;
-  font-size: 0.95rem;
+  font-size: 16px;
+  line-height: 1.375;
 }
 
 .search-box input[type="search"]::-webkit-search-cancel-button {
@@ -596,13 +608,14 @@ progress::-webkit-progress-value {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-block-size: 34px;
+  min-block-size: 36px;
   padding: 0 12px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border);
   background: var(--surface);
   font-size: 0.84rem;
   font-weight: 600;
+  line-height: 1;
   color: var(--text);
 }
 
@@ -623,15 +636,60 @@ progress::-webkit-progress-value {
   font-weight: 500;
 }
 
+.sort-wrap {
+  display: flex;
+  align-items: center;
+}
+
 .sort-select {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
   min-block-size: 36px;
-  padding: 0 10px;
+  padding: 7px 32px 7px 12px;
   border-radius: 10px;
   border: 1px solid var(--border);
   background-color: var(--bg-elevated);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23a2a8c2' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 14px 14px;
   color: var(--text);
   font-size: 16px;
   font-weight: 500;
+  line-height: 1.25;
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+.sort-select::picker-icon {
+  display: none;
+  content: none;
+}
+
+.sort-select::picker(select) {
+  background-color: var(--bg-elevated);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+:root[data-theme="light"] .sort-select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%235a617a' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .sort-select {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%235a617a' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  }
+}
+
+.sort-select:focus-visible,
+.inline-form input:focus-visible,
+.form-field input:focus-visible,
+.form-field textarea:focus-visible {
+  border-color: var(--accent);
 }
 
 .sort-select option,
@@ -1133,6 +1191,19 @@ progress::-webkit-progress-value {
   padding: 14px 16px;
 }
 
+.setting-row > div {
+  min-width: 0;
+}
+
+.setting-row:not(.setting-row--stack) > div {
+  flex: 1;
+}
+
+.setting-row:not(.setting-row--stack) > .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .setting-row + .setting-row {
   border-top: 1px solid var(--border);
 }
@@ -1228,7 +1299,7 @@ html.no-native-switch input[type="checkbox"].ios-switch:checked::after {
   border: 1px solid var(--border);
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34);
   overflow: hidden;
-  touch-action: pan-y;
+  touch-action: none;
   z-index: 30;
 }
 
@@ -1352,6 +1423,7 @@ html.no-native-switch input[type="checkbox"].ios-switch:checked::after {
   backdrop-filter: blur(24px) saturate(180%);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
   border-top: 1px solid var(--border);
+  touch-action: none;
   z-index: 35;
 }
 
@@ -1459,6 +1531,7 @@ dialog::backdrop {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  touch-action: none;
   flex-shrink: 0;
 }
 
@@ -1549,7 +1622,7 @@ dialog::backdrop {
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
   transform: scale(0.92);
   transition: transform 0.38s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.38s ease, opacity 0.2s ease;
-  touch-action: pan-y;
+  touch-action: none;
   cursor: grab;
   user-select: none;
 }
@@ -1584,6 +1657,8 @@ dialog::backdrop {
   width: 100%;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
   padding: 28px 8px;
   display: flex;
   flex-direction: column;
@@ -1987,6 +2062,7 @@ dialog::backdrop {
   gap: 10px;
   padding: 16px 16px 12px 20px;
   border-bottom: 1px solid var(--border);
+  touch-action: none;
   flex-shrink: 0;
 }
 
@@ -2001,6 +2077,8 @@ dialog::backdrop {
   min-height: 0;
   padding: 16px 20px calc(24px + var(--safe-bottom));
   overflow-y: auto;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
   -webkit-overflow-scrolling: touch;
 }
 
@@ -2106,7 +2184,19 @@ dialog::backdrop {
 }
 
 .sleep-eot-btn {
-  margin-top: 4px;
+  margin-top: 12px;
+}
+
+.sleep-custom-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sleep-custom-inputs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
 }
 
 /* Speed & A-B Loop */
@@ -2205,20 +2295,48 @@ dialog::backdrop {
 /* Forms */
 .inline-form {
   display: flex;
+  align-items: stretch;
   gap: 8px;
   margin-bottom: 14px;
+}
+
+.inline-form input {
+  flex: 1;
+  min-width: 0;
+}
+
+.inline-form .btn {
+  flex-shrink: 0;
+  min-block-size: 46px;
+  border-radius: 12px;
 }
 
 .inline-form input,
 .form-field input,
 .form-field textarea {
+  display: block;
   width: 100%;
   padding: 11px 13px;
   border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
-  font-size: 0.94rem;
+  font-size: 16px;
+  line-height: 1.375;
+}
+
+.inline-form input,
+.form-field input {
+  min-block-size: 46px;
+}
+
+.form-field input[type="number"] {
+  font-variant-numeric: tabular-nums;
+}
+
+.form-field textarea {
+  resize: vertical;
+  min-block-size: 112px;
 }
 
 .edit-form {
@@ -2691,12 +2809,16 @@ body.kb-open .mini-player {
 }
 
 .sort-select--full {
+  display: flex;
+  align-items: center;
   width: 100%;
-  min-block-size: 44px;
-  padding: 0 13px;
+  min-block-size: 46px;
+  padding: 11px 38px 11px 13px;
   border-radius: 12px;
   background-color: var(--bg-elevated);
+  background-position: right 13px center;
   color: var(--text);
+  line-height: 1.375;
 }
 
 /* Download Tab (Paste Link -> Save to Files) */
@@ -2726,13 +2848,26 @@ body.kb-open .mini-player {
 
 .dl-input-row {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   gap: 8px;
 }
 
 .dl-input-row input {
   flex: 1;
   min-width: 0;
+}
+
+.dl-input-row .btn--sm,
+.dl-input-row .icon-btn--sm {
+  min-block-size: 46px;
+  flex-shrink: 0;
+  border-radius: 12px;
+}
+
+.dl-input-row .icon-btn--sm {
+  min-inline-size: 46px;
+  border: 1px solid var(--border);
+  background: var(--surface);
 }
 
 .dl-dest-strip {

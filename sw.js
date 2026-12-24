@@ -1,5 +1,5 @@
-﻿const APP_VERSION = '1.9.1';
-const CACHE_NAME = 'aura-music-shell-v12';
+﻿const APP_VERSION = '1.9.5';
+const CACHE_NAME = 'aura-music-shell-v16';
 const DB_NAME = 'AuraMusicDB';
 const APP_SHELL = [
   './',
@@ -10,7 +10,6 @@ const APP_SHELL = [
   './js/db.js',
   './js/metadata.js',
   './js/audio-engine.js',
-  './js/sample-generator.js',
   './icons/icon.svg',
   './icons/apple-touch-icon.png',
   './icons/icon-192.png',
