@@ -1,5 +1,6 @@
 import {
   openDB,
+  loadInitialSnapshot,
   addTrack,
   getAllTracks,
   getTrackAudioBlob,
@@ -26,7 +27,18 @@ import {
 } from './metadata.js';
 import { AudioEngine, EQ_BANDS, EQ_PRESETS } from './audio-engine.js';
 
-const APP_VERSION = '1.9.5';
+const APP_VERSION = '1.9.6';
+
+// Reuse a single locale collator for fast O(N log N) sorting
+const viCollator = new Intl.Collator('vi', { sensitivity: 'base', numeric: true });
+
+// Yield to main thread during batch imports / thumbnail backfills (Modern Web Guidance)
+function yieldToMain() {
+  if ('scheduler' in window && typeof window.scheduler?.yield === 'function') {
+    return window.scheduler.yield();
+  }
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
 
 // Safe ID generator (works on both HTTPS and HTTP LAN IPs on iOS Safari)
 function makeId(prefix = 'trk') {
@@ -71,7 +83,11 @@ const state = {
   showRemainingTime: false,
   isSeeking: false,
   parsedLyrics: { synced: false, lines: [] },
+  lyricNodes: [],
   activeLyricIndex: -1,
+  lastShownSec: -1,
+  lastShownDur: -1,
+  lastShownRemaining: false,
   menuTargetTrackId: null,
   playlistPickerTrackId: null,
   editTargetTrackId: null,
@@ -172,7 +188,7 @@ async function backfillThumbnails() {
       const idx = state.tracks.findIndex((x) => x.id === t.id);
       if (idx >= 0) state.tracks[idx] = updated;
     }
-    await new Promise((r) => setTimeout(r, 0)); // yield to keep UI responsive
+    await yieldToMain(); // yield to keep UI responsive
   }
   renderAllViews();
   const cur = getCurrentTrack();
@@ -307,9 +323,21 @@ function initIOSViewportAndFeatures() {
   }
 
   let lastTouchY = 0;
+  let touchScroller = null;
+  let touchSkipGuard = false;
+  let touchCanScroll = false;
+
   document.addEventListener('touchstart', (e) => {
     if (e.touches.length === 1) {
       lastTouchY = e.touches[0].clientY;
+      touchSkipGuard = Boolean(e.target.closest('input[type="range"], textarea'));
+      if (touchSkipGuard) {
+        touchScroller = null;
+        touchCanScroll = false;
+        return;
+      }
+      touchScroller = e.target.closest('.app-main, .sheet-body, .lyrics-scroll');
+      touchCanScroll = Boolean(touchScroller && touchScroller.scrollHeight > touchScroller.clientHeight + 1);
     }
   }, { passive: true });
 
@@ -320,17 +348,10 @@ function initIOSViewportAndFeatures() {
       return;
     }
     // Keep range sliders and multiline textareas natively draggable/scrollable
-    if (e.target.closest('input[type="range"], textarea')) return;
+    if (touchSkipGuard) return;
 
-    const scroller = e.target.closest('.app-main, .sheet-body, .lyrics-scroll');
-    if (!scroller) {
+    if (!touchScroller || !touchCanScroll) {
       // Touch on fixed chrome (.app-header, .tab-bar, .mini-player, .np-top-bar, .sheet-header, etc.)
-      e.preventDefault();
-      return;
-    }
-
-    const canScroll = scroller.scrollHeight > scroller.clientHeight + 1;
-    if (!canScroll) {
       e.preventDefault();
       return;
     }
@@ -338,8 +359,8 @@ function initIOSViewportAndFeatures() {
     const curY = e.touches[0].clientY;
     const dy = curY - lastTouchY;
     lastTouchY = curY;
-    const atTop = scroller.scrollTop <= 0;
-    const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
+    const atTop = touchScroller.scrollTop <= 0;
+    const atBottom = touchScroller.scrollTop + touchScroller.clientHeight >= touchScroller.scrollHeight - 1;
     if ((atTop && dy > 0) || (atBottom && dy < 0)) {
       e.preventDefault();
     }
@@ -434,11 +455,10 @@ function initPWA() {
 }
 
 // Data Loading & Refresh
-async function loadLibraryData() {
-  const dbTracks = await getAllTracks();
+function applyLibraryData(dbTracks, playlists) {
   state.tracks = [...state.sessionTracks, ...dbTracks].sort((a, b) => (b.dateAdded || 0) - (a.dateAdded || 0));
   state.trackMap = new Map(state.tracks.map((t) => [t.id, t]));
-  state.playlists = await getAllPlaylists();
+  state.playlists = playlists;
 
   // Prune removed IDs from active queue
   if (state.queue.length) {
@@ -449,7 +469,17 @@ async function loadLibraryData() {
   }
 
   renderAllViews();
-  updateStorageDisplay();
+  if (state.activeTab === 'settings') {
+    updateStorageDisplay();
+  }
+}
+
+async function loadLibraryData() {
+  const [dbTracks, playlists] = await Promise.all([
+    getAllTracks(),
+    getAllPlaylists()
+  ]);
+  applyLibraryData(dbTracks, playlists);
 }
 
 async function updateStorageDisplay() {
@@ -551,6 +581,7 @@ async function importFiles(fileList) {
       }
 
       progBar.value = i + 1;
+      if (i + 1 < audioFiles.length) await yieldToMain();
     }
     progWrap.hidden = true;
   }
@@ -934,10 +965,10 @@ function getFilteredSortedLibrary() {
 
   switch (state.sortBy) {
     case 'title-asc':
-      list.sort((a, b) => (a.title || '').localeCompare(b.title || '', 'vi'));
+      list.sort((a, b) => viCollator.compare(a.title || '', b.title || ''));
       break;
     case 'artist-asc':
-      list.sort((a, b) => (a.artist || '').localeCompare(b.artist || '', 'vi'));
+      list.sort((a, b) => viCollator.compare(a.artist || '', b.artist || ''));
       break;
     case 'duration-desc':
       list.sort((a, b) => (b.duration || 0) - (a.duration || 0));
@@ -1034,7 +1065,7 @@ function renderBrowseView() {
     albumsGrid.innerHTML = `<div class="empty-state" style="grid-column: 1 / -1;"><p>Chưa có album nào. Hãy thêm tệp nhạc từ thư viện.</p></div>`;
   } else {
     albumsGrid.innerHTML = Array.from(albumsMap.values())
-      .sort((a, b) => a.name.localeCompare(b.name, 'vi'))
+      .sort((a, b) => viCollator.compare(a.name, b.name))
       .map((al) => `
         <button type="button" class="album-card" data-open-album="${escapeHtml(al.name)}">
           <div class="album-card-art">${renderCoverHTML(al.coverTrack, al.name)}</div>
@@ -1048,7 +1079,7 @@ function renderBrowseView() {
     artistsList.innerHTML = `<li class="empty-state"><p>Chưa có nghệ sĩ nào.</p></li>`;
   } else {
     artistsList.innerHTML = Array.from(artistsMap.values())
-      .sort((a, b) => a.name.localeCompare(b.name, 'vi'))
+      .sort((a, b) => viCollator.compare(a.name, b.name))
       .map((ar) => {
         const pal = getFallbackPalette(ar.name);
         const totalDur = ar.tracks.reduce((s, x) => s + (x.duration || 0), 0);
@@ -1093,9 +1124,17 @@ function getSmartPlaylistTracks(key) {
 }
 
 function renderSmartPlaylistCounts() {
-  $('#smart-count-fav').textContent = `${getSmartPlaylistTracks('favorites').length} bài`;
-  $('#smart-count-recent').textContent = `${getSmartPlaylistTracks('recent').length} bài`;
-  $('#smart-count-top').textContent = `${getSmartPlaylistTracks('most-played').length} bài`;
+  let favCount = 0;
+  let recentCount = 0;
+  let topCount = 0;
+  for (const t of state.tracks) {
+    if (t.isFavorite) favCount++;
+    if (t.lastPlayedAt) recentCount++;
+    if ((t.playCount || 0) > 0) topCount++;
+  }
+  $('#smart-count-fav').textContent = `${favCount} bài`;
+  $('#smart-count-recent').textContent = `${Math.min(50, recentCount)} bài`;
+  $('#smart-count-top').textContent = `${Math.min(50, topCount)} bài`;
 }
 
 function renderPlaylistsView() {
@@ -1180,23 +1219,32 @@ function renderDetailView() {
 
 function renderTrackListsHighlight() {
   const cur = getCurrentTrack();
+  const curId = cur ? cur.id : null;
   const isPlaying = engine.isPlaying;
-  for (const item of $$('.track-item')) {
-    const isCur = cur && item.dataset.trackId === cur.id;
-    item.classList.toggle('is-current', Boolean(isCur));
-    item.classList.toggle('is-paused', Boolean(isCur && !isPlaying));
+
+  // O(1) update: only clear previously highlighted rows and mark the active track row(s)
+  for (const item of document.querySelectorAll('.track-item.is-current')) {
+    if (item.dataset.trackId !== curId) {
+      item.classList.remove('is-current', 'is-paused');
+      item.querySelector('.playing-eq-overlay')?.remove();
+    }
+  }
+
+  if (!curId) return;
+  const selector = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? `.track-item[data-track-id="${CSS.escape(curId)}"]`
+    : `.track-item[data-track-id="${curId}"]`;
+
+  for (const item of document.querySelectorAll(selector)) {
+    item.classList.add('is-current');
+    item.classList.toggle('is-paused', !isPlaying);
     const cover = item.querySelector('.track-cover');
-    if (cover) {
-      let overlay = cover.querySelector('.playing-eq-overlay');
-      if (isCur && !overlay) {
-        overlay = document.createElement('div');
-        overlay.className = 'playing-eq-overlay';
-        overlay.setAttribute('aria-hidden', 'true');
-        overlay.innerHTML = '<span></span><span></span><span></span>';
-        cover.appendChild(overlay);
-      } else if (!isCur && overlay) {
-        overlay.remove();
-      }
+    if (cover && !cover.querySelector('.playing-eq-overlay')) {
+      const overlay = document.createElement('div');
+      overlay.className = 'playing-eq-overlay';
+      overlay.setAttribute('aria-hidden', 'true');
+      overlay.innerHTML = '<span></span><span></span><span></span>';
+      cover.appendChild(overlay);
     }
   }
 }
@@ -1272,37 +1320,64 @@ function updateTransportButtons() {
   $('#repeat-one-badge').hidden = state.repeat !== 'one';
 }
 
-function updateTimeUI(currentTime, duration) {
+// Cached hot-path DOM refs (avoid repeated querySelector on 4Hz timeupdate)
+const hotDom = {
+  miniProgressFill: null,
+  npDialog: null,
+  npCurrentTime: null,
+  npTotalTime: null,
+  npSeek: null
+};
+
+function updateTimeUI(currentTime, duration, force = false) {
   const dur = Number.isFinite(duration) && duration > 0 ? duration : 0;
   const cur = Math.min(dur || currentTime, Math.max(0, currentTime || 0));
 
-  const pct = dur > 0 ? cur / dur : 0;
-  $('#mini-progress-fill').style.transform = `scaleX(${pct})`;
-
-  // Throttled save of playback position
+  // Throttled save of playback position (runs even while screen is locked)
   const now = Date.now();
   if (now - state.lastPositionSaveAt > 5000 && cur > 1) {
     state.lastPositionSaveAt = now;
     setSetting('lastPosition', cur).catch(() => {});
   }
 
-  // Skip Now Playing DOM work while the full-screen player is closed
-  if (!$('#now-playing-dialog').open) return;
+  // Skip visual DOM work while page is hidden (saves CPU & battery in background playback)
+  if (document.hidden && !force) return;
 
-  $('#np-current-time').textContent = formatTime(cur);
-  $('#np-total-time').textContent = state.showRemainingTime && dur > 0
-    ? `-${formatTime(Math.max(0, dur - cur))}`
-    : formatTime(dur);
+  const pct = dur > 0 ? cur / dur : 0;
+  const miniFill = hotDom.miniProgressFill || (hotDom.miniProgressFill = $('#mini-progress-fill'));
+  miniFill.style.transform = `scaleX(${pct})`;
+
+  // Skip Now Playing DOM work while the full-screen player is closed
+  const npDialog = hotDom.npDialog || (hotDom.npDialog = $('#now-playing-dialog'));
+  if (!npDialog.open) return;
+
+  const curSec = Math.floor(cur);
+  const durSec = Math.floor(dur);
+  if (force || curSec !== state.lastShownSec || durSec !== state.lastShownDur || state.showRemainingTime !== state.lastShownRemaining) {
+    state.lastShownSec = curSec;
+    state.lastShownDur = durSec;
+    state.lastShownRemaining = state.showRemainingTime;
+    const curStr = formatTime(cur);
+    const durStr = formatTime(dur);
+    (hotDom.npCurrentTime || (hotDom.npCurrentTime = $('#np-current-time'))).textContent = curStr;
+    (hotDom.npTotalTime || (hotDom.npTotalTime = $('#np-total-time'))).textContent = state.showRemainingTime && dur > 0
+      ? `-${formatTime(Math.max(0, dur - cur))}`
+      : durStr;
+    if (!state.isSeeking) {
+      (hotDom.npSeek || (hotDom.npSeek = $('#np-seek'))).setAttribute('aria-valuetext', `${curStr} / ${durStr}`);
+    }
+  }
 
   if (!state.isSeeking) {
-    const seek = $('#np-seek');
+    const seek = hotDom.npSeek || (hotDom.npSeek = $('#np-seek'));
     seek.max = dur > 0 ? dur : 100;
     seek.value = dur > 0 ? cur : 0;
-    seek.setAttribute('aria-valuetext', `${formatTime(cur)} / ${formatTime(dur)}`);
     syncRangeSlider(seek);
   }
 
-  updateActiveLyricLine(cur);
+  if (state.npMode === 'lyrics') {
+    updateActiveLyricLine(cur);
+  }
 }
 
 function updateNowPlayingBadges() {
@@ -1340,6 +1415,7 @@ function updateNowPlayingBadges() {
 function renderLyricsView(track) {
   const container = $('#lyrics-scroll');
   state.parsedLyrics = parseLyrics(track?.lyrics || '');
+  state.lyricNodes = [];
   state.activeLyricIndex = -1;
 
   if (!state.parsedLyrics.lines.length) {
@@ -1358,6 +1434,7 @@ function renderLyricsView(track) {
         ${escapeHtml(line.text)}
       </button>
     `).join('');
+    state.lyricNodes = Array.from(container.querySelectorAll('.lyric-line'));
     updateActiveLyricLine(engine.currentTime, true);
   } else {
     container.innerHTML = state.parsedLyrics.lines.map((line) => `
@@ -1369,21 +1446,32 @@ function renderLyricsView(track) {
 function updateActiveLyricLine(currentTime, forceScroll = false) {
   if (!state.parsedLyrics.synced || !state.parsedLyrics.lines.length) return;
   const lines = state.parsedLyrics.lines;
+  const target = currentTime + 0.15;
+
+  // Binary search O(log n) for active synced lyric line
+  let lo = 0;
+  let hi = lines.length - 1;
   let idx = -1;
-  for (let i = 0; i < lines.length; i++) {
-    if (currentTime + 0.15 >= lines[i].time) idx = i;
-    else break;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lines[mid].time <= target) {
+      idx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
   }
   if (idx === state.activeLyricIndex && !forceScroll) return;
 
-  const prevEl = $(`.lyric-line[data-lyric-index="${state.activeLyricIndex}"]`);
+  const prevEl = state.lyricNodes[state.activeLyricIndex];
   if (prevEl) prevEl.classList.remove('is-active');
 
   state.activeLyricIndex = idx;
-  const activeEl = $(`.lyric-line[data-lyric-index="${idx}"]`);
+  const activeEl = state.lyricNodes[idx];
   if (activeEl) {
     activeEl.classList.add('is-active');
-    if (state.npMode === 'lyrics' && $('#now-playing-dialog').open) {
+    const npDialog = hotDom.npDialog || (hotDom.npDialog = $('#now-playing-dialog'));
+    if (state.npMode === 'lyrics' && npDialog.open) {
       activeEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   }
@@ -2469,11 +2557,15 @@ function bindEvents() {
       return;
     }
     if (!getCurrentTrack()) return;
+    document.body.classList.add('np-open');
     npDialog.showModal();
-    updateTimeUI(engine.currentTime, engine.duration);
+    updateTimeUI(engine.currentTime, engine.duration, true);
     if (state.npMode === 'lyrics') updateActiveLyricLine(engine.currentTime, true);
   });
   $('#btn-np-close').addEventListener('click', () => npDialog.close());
+  npDialog.addEventListener('close', () => {
+    document.body.classList.remove('np-open');
+  });
 
   // Gentle touch swipe-down on Now Playing header/artwork to dismiss
   let touchStartY = 0;
@@ -2543,7 +2635,7 @@ function bindEvents() {
 
   $('#btn-toggle-remaining').addEventListener('click', () => {
     state.showRemainingTime = !state.showRemainingTime;
-    updateTimeUI(engine.currentTime, engine.duration);
+    updateTimeUI(engine.currentTime, engine.duration, true);
   });
 
   // Volume Controls
@@ -3248,6 +3340,12 @@ function bindEvents() {
     }
   });
 
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && getCurrentTrack()) {
+      updateTimeUI(engine.currentTime, engine.duration, true);
+    }
+  });
+
   // Desktop Keyboard Shortcuts
   document.addEventListener('keydown', (e) => {
     if (e.target.closest('input, textarea, select')) return;
@@ -3271,8 +3369,12 @@ function bindEvents() {
     } else if (e.code === 'KeyR') {
       cycleRepeat();
     } else if (e.code === 'KeyL') {
-      if (!$('#now-playing-dialog').open) $('#now-playing-dialog').showModal();
+      if (!$('#now-playing-dialog').open) {
+        document.body.classList.add('np-open');
+        $('#now-playing-dialog').showModal();
+      }
       setNowPlayingMode('lyrics');
+      updateTimeUI(engine.currentTime, engine.duration, true);
     }
   });
 }
@@ -3284,54 +3386,31 @@ async function init() {
   buildEqualizerUI();
   bindEvents();
 
-  await openDB();
+  // Single IndexedDB transaction loads all settings + tracks + playlists at once
+  const { settings, tracks: dbTracks, playlists } = await loadInitialSnapshot();
+  const readPref = (key, fallback) => (settings.has(key) ? settings.get(key) : fallback);
 
-  // Restore user preferences
-  const [
-    savedTheme,
-    savedShuffle,
-    savedRepeat,
-    savedRate,
-    savedVol,
-    savedEqPreset,
-    savedEqGains,
-    savedDspEnabled,
-    savedSleepCustomMin,
-    lastTrackId,
-    lastPosition,
-    lastQueueIds,
-    savedSaveMode,
-    savedFolderHandle,
-    savedFolderLabel,
-    savedFilenamePattern,
-    savedSessionOnly,
-    savedDlApiUrl,
-    savedDlApiToken,
-    savedDlFormat,
-    savedDlHistory
-  ] = await Promise.all([
-    getSetting('theme', 'dark'),
-    getSetting('shuffle', false),
-    getSetting('repeat', 'off'),
-    getSetting('playbackRate', 1),
-    getSetting('volume', 1),
-    getSetting('eqPreset', 'flat'),
-    getSetting('eqGains', [0, 0, 0, 0, 0]),
-    getSetting('dspEnabled', false),
-    getSetting('sleepCustomMinutes', 20),
-    getSetting('lastTrackId', null),
-    getSetting('lastPosition', 0),
-    getSetting('lastQueueIds', []),
-    getSetting('saveMode', isIOSDevice() ? 'files-share' : 'browser-downloads'),
-    getSetting('saveFolderHandle', null),
-    getSetting('saveFolderLabel', 'AuraMusic'),
-    getSetting('saveFilenamePattern', 'artist-title'),
-    getSetting('sessionOnlyImport', false),
-    getSetting('dlApiUrl', ''),
-    getSetting('dlApiToken', ''),
-    getSetting('dlFormat', 'mp3'),
-    getSetting('dlHistory', [])
-  ]);
+  const savedTheme = readPref('theme', 'dark');
+  const savedShuffle = readPref('shuffle', false);
+  const savedRepeat = readPref('repeat', 'off');
+  const savedRate = readPref('playbackRate', 1);
+  const savedVol = readPref('volume', 1);
+  const savedEqPreset = readPref('eqPreset', 'flat');
+  const savedEqGains = readPref('eqGains', [0, 0, 0, 0, 0]);
+  const savedDspEnabled = readPref('dspEnabled', false);
+  const savedSleepCustomMin = readPref('sleepCustomMinutes', 20);
+  const lastTrackId = readPref('lastTrackId', null);
+  const lastPosition = readPref('lastPosition', 0);
+  const lastQueueIds = readPref('lastQueueIds', []);
+  const savedSaveMode = readPref('saveMode', isIOSDevice() ? 'files-share' : 'browser-downloads');
+  const savedFolderHandle = readPref('saveFolderHandle', null);
+  const savedFolderLabel = readPref('saveFolderLabel', 'AuraMusic');
+  const savedFilenamePattern = readPref('saveFilenamePattern', 'artist-title');
+  const savedSessionOnly = readPref('sessionOnlyImport', false);
+  const savedDlApiUrl = readPref('dlApiUrl', '');
+  const savedDlApiToken = readPref('dlApiToken', '');
+  const savedDlFormat = readPref('dlFormat', 'mp3');
+  const savedDlHistory = readPref('dlHistory', []);
 
   applyTheme(savedTheme);
   state.shuffle = Boolean(savedShuffle);
@@ -3371,7 +3450,7 @@ async function init() {
   syncSavePathUI();
   syncDlFormatUI();
 
-  await loadLibraryData();
+  applyLibraryData(dbTracks, playlists);
 
   // Restore last track into Mini Player (paused, ready to resume)
   if (lastTrackId && state.trackMap.has(lastTrackId)) {

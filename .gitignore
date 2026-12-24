@@ -1,5 +1,8 @@
 node_modules/
 .wrangler/
 .dev.vars
+.env
+.env.local
+*.local.txt
 .DS_Store
 Thumbs.db

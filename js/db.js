@@ -202,6 +202,24 @@ export async function setSetting(key, value) {
   await txDone(tx);
 }
 
+// Single-transaction startup snapshot (replaces 20+ sequential IndexedDB transactions on iOS Safari)
+export async function loadInitialSnapshot() {
+  const db = await openDB();
+  const tx = db.transaction(['meta', 'tracks', 'playlists'], 'readonly');
+  const [metaRows, tracks, playlists] = await Promise.all([
+    reqPromise(tx.objectStore('meta').getAll()),
+    reqPromise(tx.objectStore('tracks').getAll()),
+    reqPromise(tx.objectStore('playlists').getAll())
+  ]);
+  const settings = new Map();
+  for (const row of metaRows) {
+    if (row && typeof row.key === 'string') settings.set(row.key, row.value);
+  }
+  tracks.sort((a, b) => (b.dateAdded || 0) - (a.dateAdded || 0));
+  playlists.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  return { settings, tracks, playlists };
+}
+
 export async function getStorageInfo(tracks = []) {
   const libraryBytes = tracks.reduce((sum, t) => sum + (t.fileSize || 0), 0);
   let quota = null;

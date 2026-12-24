@@ -1,5 +1,5 @@
-﻿const APP_VERSION = '1.9.5';
-const CACHE_NAME = 'aura-music-shell-v16';
+﻿const APP_VERSION = '1.9.6';
+const CACHE_NAME = 'aura-music-shell-v17';
 const DB_NAME = 'AuraMusicDB';
 const APP_SHELL = [
   './',
@@ -105,13 +105,17 @@ async function handleOfflineAudioRequest(request, url) {
         });
       }
 
-      const chunk = buffer.slice(start, end + 1);
+      // Zero-copy view avoids reallocating large ArrayBuffers on every HTTP 206 Range request
+      const chunkLen = end - start + 1;
+      const chunk = buffer instanceof ArrayBuffer
+        ? new Uint8Array(buffer, start, chunkLen)
+        : buffer.slice(start, end + 1);
       return new Response(chunk, {
         status: 206,
         statusText: 'Partial Content',
         headers: {
           'Content-Type': mime,
-          'Content-Length': String(chunk.byteLength),
+          'Content-Length': String(chunkLen),
           'Content-Range': `bytes ${start}-${end}/${total}`,
           'Accept-Ranges': 'bytes',
           'Cache-Control': 'no-store'
@@ -201,17 +205,24 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // HTML, CSS, JS, manifest: network-first with cache fallback so updates stay version-matched online and load instantaneously offline
-  event.respondWith(
-    fetch(request)
-      .then((response) => {
-        if (response.ok) {
-          const copy = response.clone();
-          const cacheKey = request.mode === 'navigate' ? './index.html' : request;
-          caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
-        }
-        return response;
-      })
-      .catch(() => caches.match(request.mode === 'navigate' ? './index.html' : request))
-  );
+  // HTML, CSS, JS, manifest: network-first with 2.5s timeout fallback so slow/flaky 4G opens immediately from cache
+  event.respondWith((async () => {
+    const cacheKey = request.mode === 'navigate' ? './index.html' : request;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    try {
+      const response = await fetch(request, { signal: controller.signal });
+      clearTimeout(timer);
+      if (response.ok) {
+        const copy = response.clone();
+        caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
+      }
+      return response;
+    } catch {
+      clearTimeout(timer);
+      const cached = await caches.match(cacheKey);
+      if (cached) return cached;
+      return fetch(request);
+    }
+  })());
 });

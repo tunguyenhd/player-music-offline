@@ -1333,9 +1333,11 @@ html.no-native-switch input[type="checkbox"].ios-switch:checked::after {
 
 .mini-progress-fill {
   height: 100%;
-  width: 0%;
+  width: 100%;
   background: linear-gradient(90deg, var(--track-accent), #38bdf8);
-  transition: width 0.2s linear;
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform 0.25s linear;
 }
 
 .mini-player-inner {
@@ -1358,6 +1360,9 @@ html.no-native-switch input[type="checkbox"].ios-switch:checked::after {
   color: var(--text);
   padding: 0;
   text-align: left;
+}
+
+.mini-track-trigger.is-swiping {
   will-change: transform, opacity;
 }
 
@@ -1503,8 +1508,7 @@ dialog::backdrop {
     #0a0b14;
   background-size: cover;
   background-position: center;
-  filter: blur(48px) saturate(145%) brightness(0.45);
-  transform: scale(1.1);
+  filter: blur(32px) saturate(140%) brightness(0.45);
   pointer-events: none;
   z-index: 0;
 }
@@ -2632,26 +2636,42 @@ textarea,
   background: color-mix(in srgb, var(--track-accent) 14%, var(--surface));
 }
 
-/* Skip layout/paint work for off-screen rows in long libraries */
+/* Skip layout/paint work for off-screen rows & cards in long libraries */
 .track-list > .track-item {
+  contain: layout style;
   content-visibility: auto;
   contain-intrinsic-size: auto 66px;
 }
 
-/* Mini progress uses a compositor-only transform instead of width */
-.mini-progress-fill {
-  width: 100%;
-  transform: scaleX(0);
-  transform-origin: left center;
-  transition: transform 0.25s linear;
-  will-change: transform;
+.card-grid > .album-card {
+  contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 196px;
 }
 
-/* Cheaper blurred backdrop (fed with a small thumbnail) */
+.group-list > .group-row {
+  contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 68px;
+}
+
+/* Isolate layout/style work inside fixed chrome and bottom sheets */
+.app-header,
+.tab-bar,
+.mini-player,
+.sheet-dialog {
+  contain: layout style;
+}
+
+/* Pause invisible library EQ bar animation while Now Playing covers the screen */
+body.np-open .playing-eq-overlay span {
+  animation-play-state: paused;
+}
+
+/* Cheaper blurred backdrop (fed with a small 144px thumbnail) */
 .np-backdrop-art {
-  inset: -60px;
+  inset: -48px;
   transform: none;
-  filter: blur(40px) saturate(140%) brightness(0.45);
 }
 
 /* Now Playing: respect landscape safe areas */
