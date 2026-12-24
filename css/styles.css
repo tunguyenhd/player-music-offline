@@ -2898,3 +2898,27 @@ body.kb-open .mini-player {
   gap: 8px;
   margin-top: 12px;
 }
+
+.dl-fallback-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  padding: 13px 15px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.dl-fallback-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.dl-fallback-card a.btn,
+.dl-ready-actions a.btn {
+  text-decoration: none;
+  flex-shrink: 0;
+  white-space: nowrap;
+}

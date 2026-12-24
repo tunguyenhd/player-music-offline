@@ -27,7 +27,7 @@ import {
 } from './metadata.js';
 import { AudioEngine, EQ_BANDS, EQ_PRESETS } from './audio-engine.js';
 
-const APP_VERSION = '1.9.7';
+const APP_VERSION = '1.9.8';
 
 // Reuse a single locale collator for fast O(N log N) sorting
 const viCollator = new Intl.Collator('vi', { sensitivity: 'base', numeric: true });
@@ -2053,7 +2053,7 @@ async function exportTrackToFile(trackId) {
   await saveBlobToDevice(blob, filename);
 }
 
-function setDlStatus({ visible = true, text = '', pct = 0, ready = false }) {
+function setDlStatus({ visible = true, text = '', pct = 0, ready = false, error = false }) {
   const box = $('#dl-status-box');
   box.hidden = !visible;
   if (!visible) return;
@@ -2061,6 +2061,8 @@ function setDlStatus({ visible = true, text = '', pct = 0, ready = false }) {
   $('#dl-status-pct').textContent = `${Math.round(pct)}%`;
   $('#dl-progress-bar').value = Math.max(0, Math.min(100, pct));
   $('#dl-ready-actions').hidden = !ready;
+  const errActions = $('#dl-error-actions');
+  if (errActions) errActions.hidden = !error;
 }
 
 async function readResponseBlobWithProgress(response, onProgress) {
@@ -2242,7 +2244,7 @@ async function startLinkDownload(rawUrl) {
     });
   } catch (err) {
     console.error('Download failed:', err);
-    setDlStatus({ visible: true, text: `Lỗi: ${err.message || 'Không thể tải tệp'}`, pct: 0, ready: false });
+    setDlStatus({ visible: true, text: `Lỗi: ${err.message || 'Không thể tải tệp'}`, pct: 0, ready: false, error: true });
     showToast(err.message || 'Không thể tải tệp từ liên kết này');
   } finally {
     state.dlBusy = false;
@@ -3289,6 +3291,17 @@ function bindEvents() {
     e.preventDefault();
     startLinkDownload(dlUrlInput.value);
   });
+
+  // External fallback downloader (auto-copies entered URL synchronously so iOS Safari opens target="_blank" cleanly)
+  for (const link of $$('[data-dl-fallback-link]')) {
+    link.addEventListener('click', () => {
+      const entered = dlUrlInput.value.trim();
+      if (entered && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(entered).catch(() => {});
+        showToast('Đã chép link — dán vào en.loader.to để tải về Tệp');
+      }
+    });
+  }
 
   $('#btn-dl-save-now').addEventListener('click', () => {
     if (!state.pendingDownloadedFile) return;
