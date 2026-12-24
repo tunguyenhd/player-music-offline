@@ -53,6 +53,8 @@ export class AudioEngine extends EventTarget {
     this.sleepTimerMode = 'off'; // 'off' | 'countdown' | 'end-of-track'
     this.sleepEndTime = 0;
     this.sleepInterval = null;
+    this._sleepLastSec = -1;
+    this._suspendTimer = null;
 
     // A-B Loop
     this.loopA = null;
@@ -174,9 +176,28 @@ export class AudioEngine extends EventTarget {
     return AudioEngine._silent;
   }
 
+  _cancelSuspendAudioCtx() {
+    if (this._suspendTimer) {
+      clearTimeout(this._suspendTimer);
+      this._suspendTimer = null;
+    }
+  }
+
+  _scheduleSuspendAudioCtx() {
+    this._cancelSuspendAudioCtx();
+    if (!this.audioCtx || this.audioCtx.state !== 'running') return;
+    this._suspendTimer = setTimeout(() => {
+      this._suspendTimer = null;
+      if (this.audio.paused && this.audioCtx && this.audioCtx.state === 'running') {
+        this.audioCtx.suspend().catch(() => {});
+      }
+    }, 2500);
+  }
+
   _bindAudioEvents(el) {
     el.addEventListener('play', () => {
       if (el !== this.audio || this._unlocking) return;
+      this._cancelSuspendAudioCtx();
       this._setPlaybackAudioSession();
       if (this.audioCtx && this.audioCtx.state === 'suspended') {
         this.audioCtx.resume().catch(() => {});
@@ -189,6 +210,7 @@ export class AudioEngine extends EventTarget {
 
     el.addEventListener('playing', () => {
       if (el !== this.audio || this._unlocking) return;
+      this._cancelSuspendAudioCtx();
       // Re-bind on 'playing' so iOS Safari Lock Screen binds previoustrack/nexttrack after media activates
       this._setPlaybackAudioSession();
       this._bindMediaSession();
@@ -198,6 +220,7 @@ export class AudioEngine extends EventTarget {
 
     el.addEventListener('pause', () => {
       if (el !== this.audio || this._unlocking) return;
+      this._scheduleSuspendAudioCtx();
       this._updateMediaSessionPlaybackState();
       this._emit('pause');
     });
@@ -455,6 +478,7 @@ export class AudioEngine extends EventTarget {
 
   // Lazy Web Audio DSP Graph (5-band EQ)
   enableDSP() {
+    this._cancelSuspendAudioCtx();
     if (this.dspActive) {
       if (this.audioCtx && this.audioCtx.state === 'suspended') {
         this.audioCtx.resume().catch(() => {});
@@ -501,6 +525,7 @@ export class AudioEngine extends EventTarget {
   // Truly detach Web Audio API by replacing <audio> with a clean native element
   // (restores rock-solid iOS background & lock-screen playback immediately without page reload!)
   disableDSP() {
+    this._cancelSuspendAudioCtx();
     if (!this.dspActive) return true;
     const wasPlaying = this.isPlaying;
     const savedTime = this.currentTime;
@@ -580,16 +605,19 @@ export class AudioEngine extends EventTarget {
     this._emit('eqchange', { gains: [...this.eqGains], preset: this.eqPreset, dspActive: this.dspActive });
   }
 
-  // Sleep Timer
+  // Sleep Timer (adaptive timeout: 1Hz during countdown, 4Hz only in final 6s fade-out)
   setSleepTimerMinutes(minutes) {
     this.clearSleepTimer();
     if (!minutes || minutes <= 0) return;
 
     this.sleepTimerMode = 'countdown';
     this.sleepEndTime = Date.now() + minutes * 60 * 1000;
-    this._emit('sleeptimer-update', this.getSleepTimerState());
+    const initial = this.getSleepTimerState();
+    this._sleepLastSec = initial.remainingSec;
+    this._emit('sleeptimer-update', initial);
 
-    this.sleepInterval = setInterval(() => {
+    const tick = () => {
+      if (this.sleepTimerMode !== 'countdown') return;
       const remainingMs = this.sleepEndTime - Date.now();
       if (remainingMs <= 0) {
         this.clearSleepTimer();
@@ -602,8 +630,19 @@ export class AudioEngine extends EventTarget {
       if (remainingMs <= 5000 && this.isPlaying) {
         this._applyVolume(Math.max(0.02, this.baseVolume * (remainingMs / 5000)));
       }
-      this._emit('sleeptimer-update', this.getSleepTimerState());
-    }, 500);
+      const nextSec = Math.max(0, Math.ceil(remainingMs / 1000));
+      if (nextSec !== this._sleepLastSec) {
+        this._sleepLastSec = nextSec;
+        this._emit('sleeptimer-update', { mode: 'countdown', remainingSec: nextSec });
+      }
+      const delay = remainingMs <= 6000
+        ? 250
+        : Math.min(1000, Math.max(250, (remainingMs % 1000) || 1000));
+      this.sleepInterval = setTimeout(tick, delay);
+    };
+
+    const initRem = this.sleepEndTime - Date.now();
+    this.sleepInterval = setTimeout(tick, initRem <= 6000 ? 250 : 1000);
   }
 
   setSleepTimerEndOfTrack() {
@@ -614,9 +653,10 @@ export class AudioEngine extends EventTarget {
 
   clearSleepTimer() {
     if (this.sleepInterval) {
-      clearInterval(this.sleepInterval);
+      clearTimeout(this.sleepInterval);
       this.sleepInterval = null;
     }
+    this._sleepLastSec = -1;
     this.sleepTimerMode = 'off';
     this.sleepEndTime = 0;
     this._applyVolume(this.baseVolume);

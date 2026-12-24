@@ -233,6 +233,29 @@ function parseMP4(buffer) {
   return result;
 }
 
+// Parse MP4 'moov' metadata from a tail slice without loading huge 'mdat' audio into RAM
+function parseMP4Tail(buffer) {
+  const bytes = new Uint8Array(buffer);
+  if (bytes.length < 16) return null;
+  const view = new DataView(buffer);
+  // Find top-level 'moov' atom: [size:4]['m','o','o','v']
+  for (let i = 4; i <= bytes.length - 8; i++) {
+    if (bytes[i] === 0x6d && bytes[i + 1] === 0x6f && bytes[i + 2] === 0x6f && bytes[i + 3] === 0x76) {
+      const boxSize = view.getUint32(i - 4, false);
+      if (boxSize >= 16 && (i - 4) + boxSize <= bytes.length) {
+        // Synthesize minimal 'ftyp' prefix + sliced 'moov' so parseMP4 handles it uniformly
+        const moovSlice = bytes.subarray(i - 4, i - 4 + boxSize);
+        const synthetic = new Uint8Array(12 + moovSlice.length);
+        synthetic[3] = 12;
+        synthetic[4] = 0x66; synthetic[5] = 0x74; synthetic[6] = 0x79; synthetic[7] = 0x70; // 'ftyp'
+        synthetic.set(moovSlice, 12);
+        return parseMP4(synthetic.buffer);
+      }
+    }
+  }
+  return null;
+}
+
 function parseFLAC(buffer) {
   const bytes = new Uint8Array(buffer);
   if (bytes.length < 8) return null;
@@ -348,6 +371,23 @@ export function parseFileNameMeta(fileName) {
   };
 }
 
+let _webpEncodeSupported = null;
+function getCoverMime() {
+  if (_webpEncodeSupported === null) {
+    try {
+      const probe = document.createElement('canvas');
+      probe.width = 1;
+      probe.height = 1;
+      _webpEncodeSupported = probe.toDataURL('image/webp', 0.8).startsWith('data:image/webp');
+      probe.width = 0;
+      probe.height = 0;
+    } catch {
+      _webpEncodeSupported = false;
+    }
+  }
+  return _webpEncodeSupported ? 'image/webp' : 'image/jpeg';
+}
+
 export async function processCoverImage(blob) {
   if (!blob) return { coverDataUrl: null, coverThumb: null, accentColor: null };
   const url = URL.createObjectURL(blob);
@@ -367,7 +407,7 @@ export async function processCoverImage(blob) {
     const canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const ctx = canvas.getContext('2d');
     ctx.drawImage(img, 0, 0, w, h);
 
     // Extract vibrant accent color from a small sample
@@ -379,6 +419,8 @@ export async function processCoverImage(blob) {
       const sctx = sampleCanvas.getContext('2d', { willReadFrequently: true });
       sctx.drawImage(img, 0, 0, 24, 24);
       const data = sctx.getImageData(0, 0, 24, 24).data;
+      sampleCanvas.width = 0;
+      sampleCanvas.height = 0;
 
       let bestScore = -1;
       let bestRgb = [255, 59, 127];
@@ -401,7 +443,10 @@ export async function processCoverImage(blob) {
       accentColor = null;
     }
 
-    const coverDataUrl = canvas.toDataURL('image/jpeg', 0.84);
+    const mime = getCoverMime();
+    const coverDataUrl = canvas.toDataURL(mime, 0.82);
+    canvas.width = 0;
+    canvas.height = 0;
     const coverThumb = renderThumb(img);
     return { coverDataUrl, coverThumb, accentColor };
   } catch {
@@ -411,7 +456,7 @@ export async function processCoverImage(blob) {
   }
 }
 
-// Small (144px) JPEG thumbnail for list rows / mini player: ~5-8 KB instead of ~60 KB
+// Small (144px) WebP/JPEG thumbnail for list rows / mini player: ~3-6 KB instead of ~60 KB
 const THUMB_SIZE = 144;
 
 function renderThumb(img) {
@@ -424,7 +469,10 @@ function renderThumb(img) {
   const side = Math.min(sw, sh);
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, (sw - side) / 2, (sh - side) / 2, side, side, 0, 0, THUMB_SIZE, THUMB_SIZE);
-  return canvas.toDataURL('image/jpeg', 0.78);
+  const out = canvas.toDataURL(getCoverMime(), 0.76);
+  canvas.width = 0;
+  canvas.height = 0;
+  return out;
 }
 
 export async function makeThumbFromDataUrl(dataUrl) {
@@ -462,8 +510,50 @@ export function extractAudioDuration(blob) {
   });
 }
 
-export async function extractTrackMetadata(file, arrayBuffer) {
-  let tags = parseID3v2(arrayBuffer) || parseMP4(arrayBuffer) || parseFLAC(arrayBuffer) || {};
+// Read only the metadata portion of large audio files (avoids pulling 50MB FLAC/WAV into RAM)
+async function readTagsFromFileSlice(file) {
+  const size = file.size || 0;
+  if (size <= 4 * 1024 * 1024) {
+    const full = await file.arrayBuffer();
+    return parseID3v2(full) || parseMP4(full) || parseFLAC(full) || {};
+  }
+
+  const head = await file.slice(0, Math.min(size, 16)).arrayBuffer();
+  const b = new Uint8Array(head);
+
+  // ID3v2 (MP3): read exact header + tagSize only
+  if (b.length >= 10 && b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) {
+    const tagSize = readSynchsafe32(new DataView(head), 6);
+    const sliceLen = Math.min(size, Math.min(16 * 1024 * 1024, 10 + tagSize + 16));
+    const buf = await file.slice(0, sliceLen).arrayBuffer();
+    return parseID3v2(buf) || {};
+  }
+
+  // FLAC: metadata blocks (VORBIS_COMMENT + PICTURE) sit at the beginning
+  if (b.length >= 4 && b[0] === 0x66 && b[1] === 0x4c && b[2] === 0x61 && b[3] === 0x43) {
+    const buf = await file.slice(0, Math.min(size, 2 * 1024 * 1024)).arrayBuffer();
+    return parseFLAC(buf) || {};
+  }
+
+  // MP4/M4A: check head 2MB, and if moov sits at end of file check tail 2MB
+  if (b.length >= 8 && b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) {
+    const headBuf = await file.slice(0, Math.min(size, 2 * 1024 * 1024)).arrayBuffer();
+    const headTags = parseMP4(headBuf) || {};
+    if (headTags.title || headTags.artist || headTags.coverBlob) return headTags;
+    const tailStart = Math.max(0, size - 2 * 1024 * 1024);
+    const tailBuf = await file.slice(tailStart, size).arrayBuffer();
+    return parseMP4Tail(tailBuf) || headTags;
+  }
+
+  // WAV / OGG / other containers: small header probe only
+  const probe = await file.slice(0, Math.min(size, 256 * 1024)).arrayBuffer();
+  return parseID3v2(probe) || {};
+}
+
+export async function extractTrackMetadata(file, arrayBuffer = null) {
+  const tags = arrayBuffer
+    ? (parseID3v2(arrayBuffer) || parseMP4(arrayBuffer) || parseFLAC(arrayBuffer) || {})
+    : await readTagsFromFileSlice(file);
   const fallback = parseFileNameMeta(file.name);
 
   const title = tags.title || fallback.title;

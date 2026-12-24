@@ -273,9 +273,7 @@ button {
   justify-content: space-between;
   gap: 10px;
   padding: calc(max(12px, var(--safe-top)) + 4px) calc(16px + var(--safe-right)) 12px calc(16px + var(--safe-left));
-  background: var(--surface-glass);
-  backdrop-filter: blur(22px) saturate(160%);
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
   touch-action: none;
   z-index: 10;
@@ -821,30 +819,22 @@ progress::-webkit-progress-value {
 
 .playing-eq-overlay span {
   width: 3px;
-  height: 14px;
+  height: 12px;
   border-radius: 2px;
   background: #fff;
-  animation: eqPulse 0.85s ease-in-out infinite alternate;
 }
 
 .playing-eq-overlay span:nth-child(2) {
-  animation-delay: 0.25s;
   height: 18px;
 }
 
 .playing-eq-overlay span:nth-child(3) {
-  animation-delay: 0.45s;
-  height: 11px;
+  height: 9px;
 }
 
 .track-item.is-paused .playing-eq-overlay span {
-  animation-play-state: paused;
   height: 5px;
-}
-
-@keyframes eqPulse {
-  from { transform: scaleY(0.32); }
-  to { transform: scaleY(1); }
+  opacity: 0.72;
 }
 
 .track-text {
@@ -1293,11 +1283,9 @@ html.no-native-switch input[type="checkbox"].ios-switch:checked::after {
   flex-shrink: 0;
   margin: 6px calc(10px + var(--safe-right)) 8px calc(10px + var(--safe-left));
   border-radius: 18px;
-  background: var(--surface-glass);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  background: var(--bg-elevated);
   border: 1px solid var(--border);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
   overflow: hidden;
   touch-action: none;
   z-index: 30;
@@ -1424,9 +1412,7 @@ html.no-native-switch input[type="checkbox"].ios-switch:checked::after {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   padding: 6px calc(4px + var(--safe-right)) max(8px, var(--safe-bottom)) calc(4px + var(--safe-left));
-  background: var(--surface-glass);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  background: var(--bg-elevated);
   border-top: 1px solid var(--border);
   touch-action: none;
   z-index: 35;
@@ -1460,9 +1446,7 @@ dialog:modal {
 }
 
 dialog::backdrop {
-  background: rgba(5, 6, 12, 0.65);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: rgba(5, 6, 12, 0.72);
   overflow: hidden;
   overscroll-behavior: contain;
 }
@@ -1488,7 +1472,6 @@ dialog::backdrop {
 .np-dialog[open] {
   display: flex;
   flex-direction: column;
-  animation: sheetSlideUp 0.28s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .np-dialog::backdrop {
@@ -1497,18 +1480,15 @@ dialog::backdrop {
 
 .np-backdrop-art {
   position: absolute;
-  inset: -40px;
+  inset: 0;
   background:
-    radial-gradient(circle at 25% 20%, rgba(255, 59, 141, 0.45), transparent 55%),
-    radial-gradient(circle at 80% 78%, rgba(56, 189, 248, 0.32), transparent 55%),
-    #0a0b14;
+    radial-gradient(circle at 25% 18%, rgba(255, 59, 141, 0.24), transparent 56%),
+    radial-gradient(circle at 82% 80%, rgba(56, 189, 248, 0.16), transparent 56%),
+    #090a12;
   background:
-    radial-gradient(circle at 25% 20%, color-mix(in srgb, var(--track-accent) 55%, transparent), transparent 55%),
-    radial-gradient(circle at 80% 78%, rgba(56, 189, 248, 0.32), transparent 55%),
-    #0a0b14;
-  background-size: cover;
-  background-position: center;
-  filter: blur(32px) saturate(140%) brightness(0.45);
+    radial-gradient(circle at 25% 18%, color-mix(in srgb, var(--track-accent) 28%, transparent), transparent 56%),
+    radial-gradient(circle at 82% 80%, rgba(56, 189, 248, 0.16), transparent 56%),
+    #090a12;
   pointer-events: none;
   z-index: 0;
 }
@@ -1623,9 +1603,9 @@ dialog::backdrop {
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
-  transform: scale(0.92);
-  transition: transform 0.38s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.38s ease, opacity 0.2s ease;
+  box-shadow: 0 12px 26px rgba(0, 0, 0, 0.45);
+  transform: scale(0.95);
+  transition: transform 0.18s ease, opacity 0.16s ease;
   touch-action: none;
   cursor: grab;
   user-select: none;
@@ -1638,8 +1618,6 @@ dialog::backdrop {
 
 .np-dialog.is-playing .np-art-frame {
   transform: scale(1);
-  box-shadow: 0 30px 72px rgba(0, 0, 0, 0.65);
-  box-shadow: 0 30px 72px color-mix(in srgb, var(--track-accent) 28%, rgba(0, 0, 0, 0.65));
 }
 
 .np-art-frame img {
@@ -2012,7 +1990,7 @@ dialog::backdrop {
   border-radius: 24px 24px 0 0;
   background: var(--bg-elevated);
   color: var(--text);
-  box-shadow: 0 -16px 48px rgba(0, 0, 0, 0.48);
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.38);
   overflow: hidden;
 }
 
@@ -2030,7 +2008,6 @@ dialog::backdrop {
 .sheet-dialog[open] {
   display: flex;
   flex-direction: column;
-  animation: sheetSlideUp 0.24s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .sheet-dialog--tall {
@@ -2046,17 +2023,6 @@ dialog::backdrop {
   height: auto;
   border-bottom: 1px solid var(--border);
   border-radius: 22px;
-}
-
-@keyframes sheetSlideUp {
-  from {
-    opacity: 0;
-    transform: translateY(28px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
 }
 
 .sheet-header {
@@ -2458,8 +2424,7 @@ dialog::backdrop {
   position: fixed;
   inset: 0;
   z-index: 90;
-  background: rgba(9, 10, 18, 0.82);
-  backdrop-filter: blur(10px);
+  background: rgba(9, 10, 18, 0.88);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2661,17 +2626,6 @@ textarea,
 .mini-player,
 .sheet-dialog {
   contain: layout style;
-}
-
-/* Pause invisible library EQ bar animation while Now Playing covers the screen */
-body.np-open .playing-eq-overlay span {
-  animation-play-state: paused;
-}
-
-/* Cheaper blurred backdrop (fed with a small 144px thumbnail) */
-.np-backdrop-art {
-  inset: -48px;
-  transform: none;
 }
 
 /* Now Playing: respect landscape safe areas */
@@ -2943,15 +2897,4 @@ body.kb-open .mini-player {
   display: flex;
   gap: 8px;
   margin-top: 12px;
-}
-
-/* Users who prefer less transparency: skip expensive backdrop blur */
-@media (prefers-reduced-transparency: reduce) {
-  .app-header,
-  .tab-bar,
-  .mini-player {
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-    background: var(--bg-elevated);
-  }
 }
