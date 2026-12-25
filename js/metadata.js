@@ -102,13 +102,13 @@ function parseID3v2(buffer) {
     const frameBytes = bytes.subarray(offset + headerLen, offset + headerLen + frameSize);
     offset += headerLen + frameSize;
 
-    if (frameId === 'TIT2' || frameId === 'TT2') {
+    if ((frameId === 'TIT2' || frameId === 'TT2') && frameBytes.length > 1) {
       result.title = decodeId3Text(frameBytes.subarray(1), frameBytes[0]);
-    } else if (frameId === 'TPE1' || frameId === 'TP1') {
+    } else if ((frameId === 'TPE1' || frameId === 'TP1') && frameBytes.length > 1) {
       result.artist = decodeId3Text(frameBytes.subarray(1), frameBytes[0]);
-    } else if (frameId === 'TALB' || frameId === 'TAL') {
+    } else if ((frameId === 'TALB' || frameId === 'TAL') && frameBytes.length > 1) {
       result.album = decodeId3Text(frameBytes.subarray(1), frameBytes[0]);
-    } else if (frameId === 'TYER' || frameId === 'TDRC' || frameId === 'TYE') {
+    } else if ((frameId === 'TYER' || frameId === 'TDRC' || frameId === 'TYE') && frameBytes.length > 1) {
       const y = decodeId3Text(frameBytes.subarray(1), frameBytes[0]);
       if (y) result.year = y.slice(0, 4);
     } else if ((frameId === 'USLT' || frameId === 'ULT') && frameBytes.length > 5) {
@@ -183,7 +183,7 @@ function parseMP4(buffer) {
         size = end - offset;
       }
 
-      if (size < headerSize || offset + size > end) break;
+      if (!Number.isSafeInteger(size) || size < headerSize || offset + size > end) break;
 
       const contentStart = offset + headerSize;
       const contentEnd = offset + size;
@@ -488,9 +488,22 @@ export async function makeThumbFromDataUrl(dataUrl) {
   }
 }
 
+// Reuse a single detached <audio> probe across batch imports so iOS WebKit
+// does not allocate & leak 30+ hardware AVPlayer decoders during folder imports.
+let _probeAudio = null;
+let _probeBusy = false;
+
 export function extractAudioDuration(blob) {
   return new Promise((resolve) => {
-    const audio = document.createElement('audio');
+    const shared = !_probeBusy;
+    if (shared) {
+      if (!_probeAudio) {
+        _probeAudio = document.createElement('audio');
+        _probeAudio.preload = 'metadata';
+      }
+      _probeBusy = true;
+    }
+    const audio = shared ? _probeAudio : document.createElement('audio');
     const url = URL.createObjectURL(blob);
     let settled = false;
 
@@ -498,12 +511,19 @@ export function extractAudioDuration(blob) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      audio.src = '';
+      audio.onloadedmetadata = null;
+      audio.onerror = null;
+      try {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+      } catch {}
       URL.revokeObjectURL(url);
+      if (shared) _probeBusy = false;
       resolve(Number.isFinite(dur) && dur > 0 ? dur : 0);
     };
 
-    const timer = setTimeout(() => done(0), 6000);
+    const timer = setTimeout(() => done(0), 3500);
     audio.preload = 'metadata';
     audio.onloadedmetadata = () => done(audio.duration);
     audio.onerror = () => done(0);
@@ -511,49 +531,74 @@ export function extractAudioDuration(blob) {
   });
 }
 
+function safeParseBufferTags(buf) {
+  if (!buf || !buf.byteLength) return {};
+  try {
+    const id3 = parseID3v2(buf);
+    if (id3) return id3;
+  } catch {}
+  try {
+    const mp4 = parseMP4(buf);
+    if (mp4) return mp4;
+  } catch {}
+  try {
+    const flac = parseFLAC(buf);
+    if (flac) return flac;
+  } catch {}
+  return {};
+}
+
 // Read only the metadata portion of large audio files (avoids pulling 50MB FLAC/WAV into RAM)
 async function readTagsFromFileSlice(file) {
-  const size = file.size || 0;
-  if (size <= 4 * 1024 * 1024) {
-    const full = await file.arrayBuffer();
-    return parseID3v2(full) || parseMP4(full) || parseFLAC(full) || {};
+  try {
+    const size = file.size || 0;
+    if (size <= 4 * 1024 * 1024) {
+      const full = await file.arrayBuffer();
+      return safeParseBufferTags(full);
+    }
+
+    const head = await file.slice(0, Math.min(size, 16)).arrayBuffer();
+    const b = new Uint8Array(head);
+
+    // ID3v2 (MP3): read exact header + tagSize only
+    if (b.length >= 10 && b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) {
+      const tagSize = readSynchsafe32(new DataView(head), 6);
+      const sliceLen = Math.min(size, Math.min(16 * 1024 * 1024, 10 + tagSize + 16));
+      const buf = await file.slice(0, sliceLen).arrayBuffer();
+      return safeParseBufferTags(buf);
+    }
+
+    // FLAC: metadata blocks (VORBIS_COMMENT + PICTURE) sit at the beginning
+    if (b.length >= 4 && b[0] === 0x66 && b[1] === 0x4c && b[2] === 0x61 && b[3] === 0x43) {
+      const buf = await file.slice(0, Math.min(size, 2 * 1024 * 1024)).arrayBuffer();
+      return safeParseBufferTags(buf);
+    }
+
+    // MP4/M4A: check head 2MB, and if moov sits at end of file check tail 2MB
+    if (b.length >= 8 && b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) {
+      const headBuf = await file.slice(0, Math.min(size, 2 * 1024 * 1024)).arrayBuffer();
+      const headTags = safeParseBufferTags(headBuf);
+      if (headTags.title || headTags.artist || headTags.coverBlob) return headTags;
+      const tailStart = Math.max(0, size - 2 * 1024 * 1024);
+      const tailBuf = await file.slice(tailStart, size).arrayBuffer();
+      try {
+        return parseMP4Tail(tailBuf) || headTags;
+      } catch {
+        return headTags;
+      }
+    }
+
+    // WAV / OGG / other containers: small header probe only
+    const probe = await file.slice(0, Math.min(size, 256 * 1024)).arrayBuffer();
+    return safeParseBufferTags(probe);
+  } catch {
+    return {};
   }
-
-  const head = await file.slice(0, Math.min(size, 16)).arrayBuffer();
-  const b = new Uint8Array(head);
-
-  // ID3v2 (MP3): read exact header + tagSize only
-  if (b.length >= 10 && b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) {
-    const tagSize = readSynchsafe32(new DataView(head), 6);
-    const sliceLen = Math.min(size, Math.min(16 * 1024 * 1024, 10 + tagSize + 16));
-    const buf = await file.slice(0, sliceLen).arrayBuffer();
-    return parseID3v2(buf) || {};
-  }
-
-  // FLAC: metadata blocks (VORBIS_COMMENT + PICTURE) sit at the beginning
-  if (b.length >= 4 && b[0] === 0x66 && b[1] === 0x4c && b[2] === 0x61 && b[3] === 0x43) {
-    const buf = await file.slice(0, Math.min(size, 2 * 1024 * 1024)).arrayBuffer();
-    return parseFLAC(buf) || {};
-  }
-
-  // MP4/M4A: check head 2MB, and if moov sits at end of file check tail 2MB
-  if (b.length >= 8 && b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) {
-    const headBuf = await file.slice(0, Math.min(size, 2 * 1024 * 1024)).arrayBuffer();
-    const headTags = parseMP4(headBuf) || {};
-    if (headTags.title || headTags.artist || headTags.coverBlob) return headTags;
-    const tailStart = Math.max(0, size - 2 * 1024 * 1024);
-    const tailBuf = await file.slice(tailStart, size).arrayBuffer();
-    return parseMP4Tail(tailBuf) || headTags;
-  }
-
-  // WAV / OGG / other containers: small header probe only
-  const probe = await file.slice(0, Math.min(size, 256 * 1024)).arrayBuffer();
-  return parseID3v2(probe) || {};
 }
 
 export async function extractTrackMetadata(file, arrayBuffer = null) {
   const tags = arrayBuffer
-    ? (parseID3v2(arrayBuffer) || parseMP4(arrayBuffer) || parseFLAC(arrayBuffer) || {})
+    ? safeParseBufferTags(arrayBuffer)
     : await readTagsFromFileSlice(file);
   const fallback = parseFileNameMeta(file.name);
 
@@ -563,10 +608,11 @@ export async function extractTrackMetadata(file, arrayBuffer = null) {
   const year = tags.year || '';
   const lyrics = tags.lyrics || '';
 
-  const [{ coverDataUrl, coverThumb, accentColor }, duration] = await Promise.all([
-    processCoverImage(tags.coverBlob),
-    extractAudioDuration(file)
+  const [coverResult, duration] = await Promise.all([
+    processCoverImage(tags.coverBlob).catch(() => ({ coverDataUrl: null, coverThumb: null, accentColor: null })),
+    extractAudioDuration(file).catch(() => 0)
   ]);
+  const { coverDataUrl, coverThumb, accentColor } = coverResult;
 
   const palette = getFallbackPalette(`${title}-${artist}`);
 

@@ -28,7 +28,7 @@ import {
 } from './metadata.js';
 import { AudioEngine, EQ_BANDS, EQ_PRESETS } from './audio-engine.js';
 
-const APP_VERSION = '1.9.9';
+const APP_VERSION = '1.9.11';
 
 // Reuse a single locale collator for fast O(N log N) sorting
 const viCollator = new Intl.Collator('vi', { sensitivity: 'base', numeric: true });
@@ -121,6 +121,7 @@ const state = {
   dlFormat: 'mp3', // 'mp3' | 'm4a' | 'webm' | 'aac' | 'flac' | 'opus' | 'ogg' | 'wav' | '360' | '480' | '720' | '1080'
   dlHistory: [],
   dlBusy: false,
+  isImporting: false,
   pendingDownloadedFile: null // { blob, filename, title, artist, mimeType }
 };
 
@@ -140,14 +141,14 @@ function syncRangeSlider(el) {
 }
 
 // Toast Notification
-function showToast(msg) {
+function showToast(msg, durationMs = 2600) {
   const el = $('#toast');
   el.textContent = msg;
   el.classList.add('is-visible');
   clearTimeout(state.toastTimer);
   state.toastTimer = setTimeout(() => {
     el.classList.remove('is-visible');
-  }, 2600);
+  }, durationMs);
 }
 
 // Safe Cover Renderer (list rows / mini player use the small thumbnail)
@@ -513,130 +514,302 @@ async function updateStorageDisplay() {
   }
 }
 
-// File Import (Audio & .LRC)
+// File Import (Audio & .LRC) with iOS batch resilience & 2-tier deduplication
+const AUDIO_EXT_RE = /\.(mp3|m4a|m4b|m4r|aac|wav|flac|ogg|oga|opus|webm|weba|mp4|caf|aif|aiff|aifc|alac|wma|amr|3gp|mka|mpeg|mpga|mp2)$/i;
+
 function isAudioFile(file) {
-  if (file.type && file.type.startsWith('audio/')) return true;
-  return /\.(mp3|m4a|aac|wav|flac|ogg|opus|webm|mp4|caf|aiff)$/i.test(file.name);
+  if (!file) return false;
+  if (file.type && (file.type.startsWith('audio/') || file.type === 'application/ogg')) return true;
+  return AUDIO_EXT_RE.test(file.name || '');
 }
 
 function isLrcFile(file) {
-  return /\.(lrc|txt)$/i.test(file.name);
+  return /\.(lrc|txt)$/i.test(file?.name || '');
+}
+
+function normalizeTextKey(str) {
+  return String(str || '').normalize('NFC').trim().toLowerCase();
 }
 
 function normalizeBaseName(name) {
-  return name.replace(/\.[^/.]+$/, '').toLowerCase().trim();
+  return normalizeTextKey(String(name || '').replace(/\.[^/.]+$/, ''));
+}
+
+function makeFileDupKey(fileName, fileSize) {
+  const normName = normalizeTextKey(fileName);
+  const size = Number(fileSize) || 0;
+  if (!normName) return null;
+  return size > 0 ? `${normName}::${size}` : normName;
+}
+
+function makeContentDupKey(title, artist, fileSize) {
+  const normTitle = normalizeTextKey(title);
+  const normArtist = normalizeTextKey(artist);
+  const size = Number(fileSize) || 0;
+  if (!normTitle || size <= 0) return null;
+  return `${normTitle}::${normArtist}::${size}`;
+}
+
+function readViaFileReader(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error || new Error('FileReader failed'));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+// Resilient file reader for iPhone Files / iCloud Drive (retries transient NotReadableError via FileReader)
+async function readFileArrayBufferSafe(file) {
+  try {
+    return await file.arrayBuffer();
+  } catch (firstErr) {
+    await new Promise((r) => setTimeout(r, 300));
+    try {
+      return await readViaFileReader(file);
+    } catch {
+      throw firstErr;
+    }
+  }
 }
 
 async function importFiles(fileList) {
   const files = Array.from(fileList || []);
-  if (!files.length) return;
+  if (!files.length) return { importedCount: 0, duplicateCount: 0, failedCount: 0, newlyAdded: [] };
+
+  if (state.isImporting) {
+    showToast('Đang nhập tệp nhạc, vui lòng đợi hoàn tất...');
+    return { importedCount: 0, duplicateCount: 0, failedCount: 0, newlyAdded: [] };
+  }
 
   const audioFiles = files.filter(isAudioFile);
   const lrcFiles = files.filter((f) => !isAudioFile(f) && isLrcFile(f));
+  const unsupportedCount = files.length - audioFiles.length - lrcFiles.length;
 
   if (!audioFiles.length && !lrcFiles.length) {
-    showToast('Không tìm thấy tệp nhạc hợp lệ (MP3, M4A, FLAC, WAV, OGG, AAC)');
-    return;
+    showToast('Không tìm thấy tệp nhạc hợp lệ (MP3, M4A, FLAC, WAV, OGG, AAC, OPUS)');
+    return { importedCount: 0, duplicateCount: 0, failedCount: 0, newlyAdded: [] };
   }
 
+  state.isImporting = true;
   const progWrap = $('#import-progress');
   const progText = $('#import-progress-text');
   const progCount = $('#import-progress-count');
   const progBar = $('#import-progress-bar');
 
+  // Build 2-tier duplicate lookup sets from existing library (and track current batch to block intra-batch dupes)
+  const existingFileKeys = new Set();
+  const existingContentKeys = new Set();
+  const existingSourceTracks = state.sessionOnlyImport
+    ? state.tracks
+    : state.tracks.filter((t) => !t.sessionOnly);
+
+  for (const t of existingSourceTracks) {
+    const fk = makeFileDupKey(t.fileName, t.fileSize);
+    if (fk) existingFileKeys.add(fk);
+    const ck = makeContentDupKey(t.title, t.artist, t.fileSize);
+    if (ck) existingContentKeys.add(ck);
+  }
+
   let importedCount = 0;
+  let duplicateCount = 0;
+  let failedCount = 0;
+  let quotaExceeded = false;
+  let readErrorCount = 0;
   let lrcAttachedCount = 0;
   const newlyAdded = [];
+  const ios = isIOSDevice();
+  const batchBaseTs = Date.now();
 
-  if (audioFiles.length) {
-    progWrap.hidden = false;
-    progBar.max = audioFiles.length;
-    progBar.value = 0;
+  try {
+    if (audioFiles.length) {
+      progWrap.hidden = false;
+      progBar.max = audioFiles.length;
+      progBar.value = 0;
 
-    for (let i = 0; i < audioFiles.length; i++) {
-      const file = audioFiles[i];
-      progText.textContent = `Đang nhập: ${file.name}`;
-      progCount.textContent = `${i + 1}/${audioFiles.length}`;
+      for (let i = 0; i < audioFiles.length; i++) {
+        const file = audioFiles[i];
+        progText.textContent = `Đang nhập: ${file.name}`;
+        progCount.textContent = `${i + 1}/${audioFiles.length}`;
 
-      try {
-        // In session-only mode, read only metadata header slice instead of pulling 50MB FLAC/WAV into RAM
-        const buffer = state.sessionOnlyImport ? null : await file.arrayBuffer();
-        const meta = await extractTrackMetadata(file, buffer);
-        const trackRecord = {
-          id: makeId('trk'),
-          title: meta.title,
-          artist: meta.artist,
-          album: meta.album,
-          year: meta.year,
-          duration: meta.duration,
-          mimeType: file.type || guessMimeType(file.name),
-          fileName: file.name,
-          fileSize: file.size || (buffer ? buffer.byteLength : 0),
-          dateAdded: Date.now() + i,
-          playCount: 0,
-          lastPlayedAt: null,
-          isFavorite: false,
-          lyrics: meta.lyrics || '',
-          hasCover: Boolean(meta.coverDataUrl),
-          coverThumb: meta.coverThumb || null,
-          accentColor: meta.accentColor,
-          sessionOnly: Boolean(state.sessionOnlyImport)
-        };
-        if (state.sessionOnlyImport) {
-          state.sessionTracks.unshift(trackRecord);
-          state.sessionBlobs.set(trackRecord.id, file);
-          if (meta.coverDataUrl) putCoverCache(trackRecord.id, meta.coverDataUrl);
-        } else {
-          await addTrack(trackRecord, buffer, trackRecord.mimeType, meta.coverDataUrl);
+        // Tier 1 dedup: instant 0ms skip on matching NFC filename + byte size (before reading file!)
+        const fileKey = makeFileDupKey(file.name, file.size);
+        if (fileKey && existingFileKeys.has(fileKey)) {
+          duplicateCount++;
+          progBar.value = i + 1;
+          continue;
         }
-        newlyAdded.push(trackRecord);
-        importedCount++;
-      } catch (err) {
-        console.error('Import error:', file.name, err);
+
+        if (quotaExceeded) {
+          failedCount++;
+          progBar.value = i + 1;
+          continue;
+        }
+
+        let buffer = null;
+        try {
+          // In session-only mode, read only metadata header slice instead of pulling 50MB FLAC/WAV into RAM
+          if (!state.sessionOnlyImport) {
+            buffer = await readFileArrayBufferSafe(file);
+            if (!buffer || buffer.byteLength === 0) {
+              const emptyErr = new Error('Tệp rỗng hoặc chưa tải từ iCloud về máy');
+              emptyErr.name = 'NotReadableError';
+              throw emptyErr;
+            }
+          }
+          const actualSize = file.size || (buffer ? buffer.byteLength : 0);
+          const resolvedFileKey = makeFileDupKey(file.name, actualSize);
+          if (resolvedFileKey && existingFileKeys.has(resolvedFileKey)) {
+            duplicateCount++;
+            buffer = null;
+            progBar.value = i + 1;
+            continue;
+          }
+
+          const meta = await extractTrackMetadata(file, buffer);
+
+          // Tier 2 dedup: catches renamed copies of the exact same song (same title + artist + byte size)
+          const contentKey = makeContentDupKey(meta.title, meta.artist, actualSize);
+          if (contentKey && existingContentKeys.has(contentKey)) {
+            duplicateCount++;
+            buffer = null;
+            progBar.value = i + 1;
+            continue;
+          }
+
+          const trackRecord = {
+            id: makeId('trk'),
+            title: meta.title,
+            artist: meta.artist,
+            album: meta.album,
+            year: meta.year,
+            duration: meta.duration,
+            mimeType: file.type || guessMimeType(file.name),
+            fileName: file.name,
+            fileSize: actualSize,
+            dateAdded: batchBaseTs + i,
+            playCount: 0,
+            lastPlayedAt: null,
+            isFavorite: false,
+            lyrics: meta.lyrics || '',
+            hasCover: Boolean(meta.coverDataUrl),
+            coverThumb: meta.coverThumb || null,
+            accentColor: meta.accentColor,
+            sessionOnly: Boolean(state.sessionOnlyImport)
+          };
+
+          if (state.sessionOnlyImport) {
+            state.sessionTracks.unshift(trackRecord);
+            state.sessionBlobs.set(trackRecord.id, file);
+            if (meta.coverDataUrl) putCoverCache(trackRecord.id, meta.coverDataUrl);
+          } else {
+            await addTrack(trackRecord, buffer, trackRecord.mimeType, meta.coverDataUrl);
+            // If a matching temporary session-only copy existed, remove it so the library never shows duplicates
+            const staleSessionIdx = state.sessionTracks.findIndex(
+              (st) => makeFileDupKey(st.fileName, st.fileSize) === resolvedFileKey
+            );
+            if (staleSessionIdx >= 0) {
+              const stale = state.sessionTracks.splice(staleSessionIdx, 1)[0];
+              if (stale) state.sessionBlobs.delete(stale.id);
+            }
+          }
+
+          if (resolvedFileKey) existingFileKeys.add(resolvedFileKey);
+          if (contentKey) existingContentKeys.add(contentKey);
+          newlyAdded.push(trackRecord);
+          importedCount++;
+        } catch (err) {
+          failedCount++;
+          const errName = err?.name || '';
+          if (errName === 'QuotaExceededError') {
+            quotaExceeded = true;
+          } else if (errName === 'NotReadableError' || errName === 'SecurityError') {
+            readErrorCount++;
+          }
+          console.error('Import error:', file.name, err);
+        } finally {
+          buffer = null; // release ArrayBuffer reference immediately for iOS WebKit GC
+        }
+
+        progBar.value = i + 1;
+        if (i + 1 < audioFiles.length) {
+          // Give iOS WebKit GC a brief breather every 5 files during large folder imports (e.g. 36+ tracks)
+          if (ios && (i + 1) % 5 === 0) {
+            await new Promise((r) => setTimeout(r, 30));
+          } else {
+            await yieldToMain();
+          }
+        }
       }
-
-      progBar.value = i + 1;
-      if (i + 1 < audioFiles.length) await yieldToMain();
+      progWrap.hidden = true;
     }
-    progWrap.hidden = true;
-  }
 
-  await loadLibraryData();
-
-  // Match .lrc files to newly imported or existing tracks by filename
-  for (const lrcFile of lrcFiles) {
-    const text = await lrcFile.text();
-    const base = normalizeBaseName(lrcFile.name);
-    const matched = state.tracks.find(
-      (t) => normalizeBaseName(t.fileName || '') === base || normalizeBaseName(t.title || '') === base
-    );
-    if (matched) {
-      await updateTrackMeta(matched.id, { lyrics: text });
-      lrcAttachedCount++;
-    }
-  }
-
-  if (lrcAttachedCount > 0) {
     await loadLibraryData();
-    const cur = getCurrentTrack();
-    if (cur) renderLyricsView(cur);
-  }
 
-  if (importedCount > 0 && lrcAttachedCount > 0) {
-    showToast(`Đã thêm ${importedCount} bài hát & ${lrcAttachedCount} tệp lời`);
-  } else if (importedCount > 0) {
-    showToast(state.sessionOnlyImport
-      ? `Đã mở ${importedCount} bài trực tiếp từ Tệp (không lưu DB)`
-      : `Đã thêm ${importedCount} bài hát vào thư viện offline`);
-  } else if (lrcAttachedCount > 0) {
-    showToast(`Đã gắn ${lrcAttachedCount} tệp lời bài hát`);
-  }
+    // Match .lrc files to newly imported or existing tracks by filename
+    for (const lrcFile of lrcFiles) {
+      try {
+        const text = await lrcFile.text();
+        const base = normalizeBaseName(lrcFile.name);
+        const matched = state.tracks.find(
+          (t) => normalizeBaseName(t.fileName || '') === base || normalizeBaseName(t.title || '') === base
+        );
+        if (matched) {
+          await updateTrackMeta(matched.id, { lyrics: text });
+          lrcAttachedCount++;
+        }
+      } catch (err) {
+        console.error('LRC import error:', lrcFile.name, err);
+      }
+    }
 
-  // If nothing is currently loaded, load first newly added track into Mini Player
-  if (newlyAdded.length && !getCurrentTrack()) {
-    const ids = state.tracks.map((t) => t.id);
-    const startIdx = Math.max(0, ids.indexOf(newlyAdded[0].id));
-    await startQueue(ids, startIdx, 'Thư viện', { autoPlay: false });
+    if (lrcAttachedCount > 0) {
+      await loadLibraryData();
+      const cur = getCurrentTrack();
+      if (cur) renderLyricsView(cur);
+    }
+
+    // Build accurate, transparent summary toast
+    const parts = [];
+    if (importedCount > 0) {
+      parts.push(state.sessionOnlyImport
+        ? `Đã mở ${importedCount} bài từ Tệp`
+        : `Đã thêm ${importedCount} bài mới`);
+    }
+    if (duplicateCount > 0) {
+      parts.push(importedCount > 0
+        ? `bỏ qua ${duplicateCount} bài trùng`
+        : `Tất cả ${duplicateCount} bài đã có sẵn (không trùng)`);
+    }
+    if (lrcAttachedCount > 0) {
+      parts.push(`gắn ${lrcAttachedCount} tệp lời`);
+    }
+    if (quotaExceeded) {
+      parts.push(`đầy bộ nhớ (${failedCount} bài chưa lưu — bật "Chỉ phát từ Tệp" trong Cài đặt)`);
+    } else if (failedCount > 0) {
+      parts.push(readErrorCount > 0
+        ? `${failedCount} tệp lỗi đọc (hãy tải từ iCloud về máy trước)`
+        : `${failedCount} tệp bị lỗi`);
+    }
+    if (unsupportedCount > 0) {
+      parts.push(`${unsupportedCount} tệp không hỗ trợ`);
+    }
+    if (parts.length) {
+      const hasDetail = duplicateCount > 0 || failedCount > 0 || unsupportedCount > 0;
+      showToast(parts.join(' • '), hasDetail ? 4800 : 2600);
+    }
+
+    // If nothing is currently loaded, load first newly added track into Mini Player
+    if (newlyAdded.length && !getCurrentTrack()) {
+      const ids = state.tracks.map((t) => t.id);
+      const startIdx = Math.max(0, ids.indexOf(newlyAdded[0].id));
+      await startQueue(ids, startIdx, 'Thư viện', { autoPlay: false });
+    }
+
+    return { importedCount, duplicateCount, failedCount, newlyAdded };
+  } finally {
+    progWrap.hidden = true;
+    state.isImporting = false;
   }
 }
 
@@ -644,14 +817,30 @@ function guessMimeType(fileName) {
   const ext = (fileName.split('.').pop() || '').toLowerCase();
   const map = {
     mp3: 'audio/mpeg',
+    mpeg: 'audio/mpeg',
+    mpga: 'audio/mpeg',
+    mp2: 'audio/mpeg',
     m4a: 'audio/mp4',
+    m4b: 'audio/mp4',
+    m4r: 'audio/mp4',
     mp4: 'audio/mp4',
+    alac: 'audio/mp4',
     aac: 'audio/aac',
     wav: 'audio/wav',
     flac: 'audio/flac',
     ogg: 'audio/ogg',
+    oga: 'audio/ogg',
     opus: 'audio/opus',
-    webm: 'audio/webm'
+    webm: 'audio/webm',
+    weba: 'audio/webm',
+    caf: 'audio/x-caf',
+    aif: 'audio/aiff',
+    aiff: 'audio/aiff',
+    aifc: 'audio/aiff',
+    amr: 'audio/amr',
+    '3gp': 'audio/3gpp',
+    mka: 'audio/x-matroska',
+    wma: 'audio/x-ms-wma'
   };
   return map[ext] || 'audio/mpeg';
 }
@@ -3418,11 +3607,14 @@ function bindEvents() {
     const prevMode = state.sessionOnlyImport;
     state.sessionOnlyImport = true;
     try {
-      await importFiles([tempFile]);
-      const latest = state.sessionTracks[0];
+      const res = await importFiles([tempFile]);
+      const targetKey = makeFileDupKey(filename, tempFile.size);
+      const latest = res?.newlyAdded?.[0]
+        || state.tracks.find((t) => makeFileDupKey(t.fileName, t.fileSize) === targetKey)
+        || state.sessionTracks[0];
       if (latest) {
-        if (title) latest.title = title;
-        if (artist) latest.artist = artist;
+        if (title && latest.sessionOnly) latest.title = title;
+        if (artist && latest.sessionOnly) latest.artist = artist;
         const ids = state.tracks.map((t) => t.id);
         await startQueue(ids, Math.max(0, ids.indexOf(latest.id)), 'Phát tạm từ tệp tải', { autoPlay: true });
       }
@@ -3509,7 +3701,19 @@ function bindEvents() {
     }, 300000);
   });
   engine.addEventListener('timeupdate', (e) => updateTimeUI(e.detail.currentTime, e.detail.duration));
-  engine.addEventListener('loadedmetadata', (e) => updateTimeUI(engine.currentTime, e.detail.duration));
+  engine.addEventListener('loadedmetadata', (e) => {
+    const dur = e.detail.duration;
+    updateTimeUI(engine.currentTime, dur);
+    // Auto-backfill real duration for tracks whose probe timed out during a large batch import
+    const cur = getCurrentTrack();
+    if (cur && (!cur.duration || cur.duration <= 0) && Number.isFinite(dur) && dur > 0) {
+      cur.duration = dur;
+      state.dirtyViews.library = true;
+      if (!cur.sessionOnly) {
+        updateTrackMeta(cur.id, { duration: dur }).catch(() => {});
+      }
+    }
+  });
   engine.addEventListener('ended', () => nextTrack(true));
   engine.addEventListener('action-next', () => nextTrack(false));
   engine.addEventListener('action-prev', () => prevTrack());
