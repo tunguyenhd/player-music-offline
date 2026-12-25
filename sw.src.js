@@ -1,5 +1,5 @@
-﻿const APP_VERSION = '1.9.9';
-const CACHE_NAME = 'aura-music-shell-v20';
+﻿const APP_VERSION = '1.9.10';
+const CACHE_NAME = 'aura-music-shell-v21';
 const DB_NAME = 'AuraMusicDB';
 const APP_SHELL = [
   './',
@@ -197,6 +197,49 @@ async function handleOfflineAudioRequest(request, url) {
   }
 }
 
+async function handleOfflineCoverRequest(url) {
+  try {
+    const rawId = url.pathname.split('/offline-cover/').pop() || '';
+    const trackId = decodeURIComponent(rawId);
+    if (!trackId) return new Response('Missing ID', { status: 400 });
+    const dataUrl = await new Promise((resolve) => {
+      const openReq = indexedDB.open(DB_NAME);
+      openReq.onerror = () => resolve(null);
+      openReq.onsuccess = () => {
+        const db = openReq.result;
+        if (!db.objectStoreNames.contains('covers')) {
+          db.close();
+          resolve(null);
+          return;
+        }
+        const tx = db.transaction('covers', 'readonly');
+        const req = tx.objectStore('covers').get(trackId);
+        req.onsuccess = () => { db.close(); resolve(req.result?.dataUrl || null); };
+        req.onerror = () => { db.close(); resolve(null); };
+      };
+    });
+    if (!dataUrl || !dataUrl.startsWith('data:')) {
+      return new Response('Cover not found', { status: 404 });
+    }
+    const comma = dataUrl.indexOf(',');
+    const meta = dataUrl.slice(5, comma);
+    const mime = meta.split(';')[0] || 'image/jpeg';
+    const binStr = atob(dataUrl.slice(comma + 1));
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        'Content-Type': mime,
+        'Content-Length': String(bytes.byteLength),
+        'Cache-Control': 'public, max-age=86400'
+      }
+    });
+  } catch {
+    return new Response('Cover error', { status: 500 });
+  }
+}
+
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'PING_AUDIO_STREAM') {
     event.ports?.[0]?.postMessage({ ok: true, version: CACHE_NAME, appVersion: APP_VERSION });
@@ -251,6 +294,12 @@ self.addEventListener('fetch', (event) => {
   // Virtual HTTP 206 byte-range endpoint for offline tracks (supports GET & HEAD for iOS AVPlayer!)
   if ((request.method === 'GET' || request.method === 'HEAD') && url.pathname.includes('/offline-audio/')) {
     event.respondWith(handleOfflineAudioRequest(request, url));
+    return;
+  }
+
+  // Virtual HTTPS cover endpoint so iOS Lock Screen MediaMetadata uses real URLs instead of huge data: URIs
+  if (request.method === 'GET' && url.pathname.includes('/offline-cover/')) {
+    event.respondWith(handleOfflineCoverRequest(url));
     return;
   }
 
