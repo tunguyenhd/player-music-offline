@@ -443,8 +443,9 @@ export async function processCoverImage(blob) {
       accentColor = null;
     }
 
-    const mime = getCoverMime();
-    const coverDataUrl = canvas.toDataURL(mime, 0.82);
+    // Use JPEG for 512px coverDataUrl (100% compatible with iOS Lock Screen MPNowPlayingInfoCenter)
+    // while keeping 144px list thumbnails in lighter WebP
+    const coverDataUrl = canvas.toDataURL('image/jpeg', 0.82);
     canvas.width = 0;
     canvas.height = 0;
     const coverThumb = renderThumb(img);

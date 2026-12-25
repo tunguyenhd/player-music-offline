@@ -202,6 +202,17 @@ export async function setSetting(key, value) {
   await txDone(tx);
 }
 
+export async function setSettings(entries) {
+  if (!entries || !entries.length) return;
+  const db = await openDB();
+  const tx = db.transaction('meta', 'readwrite');
+  const store = tx.objectStore('meta');
+  for (const [key, value] of entries) {
+    store.put({ key, value });
+  }
+  await txDone(tx);
+}
+
 // Single-transaction startup snapshot (replaces 20+ sequential IndexedDB transactions on iOS Safari)
 export async function loadInitialSnapshot() {
   const db = await openDB();

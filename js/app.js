@@ -12,6 +12,7 @@ import {
   deletePlaylist,
   getSetting,
   setSetting,
+  setSettings,
   getStorageInfo,
   getCover,
   setCover
@@ -27,7 +28,7 @@ import {
 } from './metadata.js';
 import { AudioEngine, EQ_BANDS, EQ_PRESETS } from './audio-engine.js';
 
-const APP_VERSION = '1.9.8';
+const APP_VERSION = '1.9.9';
 
 // Reuse a single locale collator for fast O(N log N) sorting
 const viCollator = new Intl.Collator('vi', { sensitivity: 'base', numeric: true });
@@ -101,8 +102,10 @@ const state = {
   toastTimer: null,
   searchTimer: null,
   coverCache: new Map(), // trackId -> full-size cover dataURL (small LRU)
-  preloadedNext: null, // { id, objectUrl, coverUrl } fallback when SW controller isn't active yet
+  preloadedTracks: new Map(), // trackId -> { objectUrl, coverUrl } (keeps both prev & next ready synchronously!)
   swAudioReady: false, // confirmed via PING_AUDIO_STREAM handshake with SW v8+
+  bgPendingUiSync: false, // true if track changed while screen locked; syncs DOM on unlock
+  trackPersistTimer: null,
   dspEnabled: false, // Persisted EQ/DSP toggle state (auto-engages on first play gesture after reopen)
 
   // Save path & Download from link FE state
@@ -703,38 +706,115 @@ function evictSwAudioCache(trackId = null) {
   }
 }
 
-function clearPreloadedNext() {
-  if (state.preloadedNext?.objectUrl && state.preloadedNext.objectUrl !== engine.currentObjectUrl) {
-    URL.revokeObjectURL(state.preloadedNext.objectUrl);
+function warmSwAudioCache(trackIds) {
+  if (canUseSwAudio() && Array.isArray(trackIds) && trackIds.length) {
+    navigator.serviceWorker.controller.postMessage({ type: 'WARM_AUDIO_CACHE', trackIds });
   }
-  state.preloadedNext = null;
 }
 
-// Preload the next track's cover (and blob URL if SW isn't controlling yet) while foregrounded
-// so background track transitions fire synchronously with zero IndexedDB latency on iOS.
-async function preloadNextTrack() {
+function clearPreloadedTracks(keepIds = null) {
+  const keepSet = keepIds ? new Set(keepIds) : null;
+  for (const [id, item] of state.preloadedTracks.entries()) {
+    if (keepSet && keepSet.has(id)) continue;
+    if (item?.objectUrl && item.objectUrl !== engine.currentObjectUrl) {
+      URL.revokeObjectURL(item.objectUrl);
+    }
+    state.preloadedTracks.delete(id);
+  }
+}
+
+// Pre-warm BOTH next & previous tracks (in SW RAM + 2-slot Blob fallback) while awake
+// so Lock Screen Next & Back execute synchronously with ZERO IndexedDB latency on iOS.
+async function preloadAdjacentTracks() {
   if (state.queue.length < 2 || state.queueIndex < 0) return;
-  const nextIdx = (state.queueIndex + 1) % state.queue.length;
-  const nextId = state.queue[nextIdx];
-  if (!nextId || nextId === state.queue[state.queueIndex]) return;
-  const nextTrackObj = state.trackMap.get(nextId);
-  if (!nextTrackObj) return;
+  const curId = state.queue[state.queueIndex];
+  const nextId = state.queue[(state.queueIndex + 1) % state.queue.length];
+  const prevId = state.queue[(state.queueIndex - 1 + state.queue.length) % state.queue.length];
+  const adjIds = Array.from(new Set([nextId, prevId].filter((id) => id && id !== curId)));
+  if (!adjIds.length) return;
 
-  // Warm cover cache
-  const coverUrl = await getFullCoverUrl(nextTrackObj);
-  if (canUseSwAudio()) return; // SW streams ./offline-audio/<id> directly with HTTP 206 Range support
+  // 1. Warm Service Worker 3-track RAM cache (cur + next + prev) for <1ms HTTP 206 range responses
+  const swWarmIds = [curId, ...adjIds].filter((id) => {
+    const t = state.trackMap.get(id);
+    return t && !t.sessionOnly;
+  });
+  if (swWarmIds.length) warmSwAudioCache(swWarmIds);
 
-  if (state.preloadedNext?.id === nextId) return;
-  clearPreloadedNext();
-  const blob = await getTrackAudioBlob(nextId).catch(() => null);
-  if (!blob) return;
-  // Make sure queue didn't move away while reading
-  if (state.queue[(state.queueIndex + 1) % state.queue.length] !== nextId) return;
-  state.preloadedNext = {
-    id: nextId,
-    objectUrl: URL.createObjectURL(blob),
-    coverUrl
-  };
+  // 2. Keep only adjacent Blob URLs in RAM (evict stale entries)
+  clearPreloadedTracks(adjIds);
+
+  const swActive = canUseSwAudio();
+  for (const id of adjIds) {
+    const trackObj = state.trackMap.get(id);
+    if (!trackObj) continue;
+    const coverUrl = await getFullCoverUrl(trackObj);
+
+    if (trackObj.sessionOnly) continue; // already in state.sessionBlobs RAM
+    if (state.preloadedTracks.has(id)) continue;
+    // Skip duplicating giant lossless files (>25MB) when SW 206 streaming is active
+    if (swActive && (trackObj.fileSize || 0) > 25 * 1024 * 1024) continue;
+
+    const blob = await getTrackAudioBlob(id).catch(() => null);
+    if (!blob) continue;
+    // Verify queue hasn't moved away while reading
+    const nowNext = state.queue[(state.queueIndex + 1) % state.queue.length];
+    const nowPrev = state.queue[(state.queueIndex - 1 + state.queue.length) % state.queue.length];
+    if (id !== nowNext && id !== nowPrev) continue;
+
+    state.preloadedTracks.set(id, {
+      objectUrl: URL.createObjectURL(blob),
+      coverUrl
+    });
+  }
+}
+
+function scheduleTrackPersist(track, startAt, shouldCountPlay) {
+  if (state.trackPersistTimer) clearTimeout(state.trackPersistTimer);
+  const trackId = track.id;
+  const queueSnapshot = state.queue.slice(0, 200);
+  state.trackPersistTimer = setTimeout(async () => {
+    state.trackPersistTimer = null;
+    // Single batched IndexedDB transaction — avoids write-lock contention during Lock Screen switches
+    setSettings([
+      ['lastTrackId', trackId],
+      ['lastQueueIds', queueSnapshot],
+      ['lastPosition', startAt]
+    ]).catch(() => {});
+
+    if (!shouldCountPlay) return;
+    const curObj = state.trackMap.get(trackId);
+    if (!curObj) return;
+    if (curObj.sessionOnly) {
+      curObj.playCount = (curObj.playCount || 0) + 1;
+      curObj.lastPlayedAt = Date.now();
+      state.dirtyViews.playlists = true;
+      if (state.sortBy === 'plays-desc') state.dirtyViews.library = true;
+      if (!document.hidden && state.activeTab === 'playlists') renderSmartPlaylistCounts();
+    } else {
+      const updated = await updateTrackMeta(trackId, {
+        playCount: (curObj.playCount || 0) + 1,
+        lastPlayedAt: Date.now()
+      }).catch(() => null);
+      if (updated) {
+        state.trackMap.set(trackId, updated);
+        const idx = state.tracks.findIndex((t) => t.id === trackId);
+        if (idx >= 0) state.tracks[idx] = updated;
+        state.dirtyViews.playlists = true;
+        if (state.sortBy === 'plays-desc') state.dirtyViews.library = true;
+        if (!document.hidden && state.activeTab === 'playlists') renderSmartPlaylistCounts();
+      }
+    }
+  }, 1200);
+}
+
+function syncForegroundTrackUI() {
+  const track = getCurrentTrack();
+  if (!track) return;
+  document.documentElement.style.setProperty('--track-accent', track.accentColor || '#ff3b8d');
+  updateNowPlayingMeta(track);
+  renderLyricsView(track);
+  renderTrackListsHighlight();
+  if ($('#queue-dialog').open) renderQueueSheet();
 }
 
 function ensureSavedDspActive() {
@@ -755,11 +835,13 @@ async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
   const track = getCurrentTrack();
   if (!track) return;
 
-  // Determine if we can start synchronously (ZERO await before audio.play() — essential for iOS background!)
+  // Determine if we can start synchronously (ZERO await before audio.play() — essential for iOS Lock Screen!)
   const sessionBlob = state.sessionBlobs.get(track.id) || null;
+  const preloaded = state.preloadedTracks.get(track.id) || null;
   const useSw = !sessionBlob && canUseSwAudio();
-  const preloaded = (!sessionBlob && !useSw && state.preloadedNext?.id === track.id) ? state.preloadedNext : null;
-  if (preloaded) state.preloadedNext = null;
+  if (preloaded && !useSw) {
+    state.preloadedTracks.delete(track.id);
+  }
 
   const cachedCover = preloaded?.coverUrl || state.coverCache.get(track.id) || null;
   let playPromise = null;
@@ -786,32 +868,34 @@ async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
     });
   }
 
-  // Update accent color dynamically
-  document.documentElement.style.setProperty('--track-accent', track.accentColor || '#ff3b8d');
+  // Defer IndexedDB writes (batched into 1 tx after 1.2s) so SQLite never stalls audio loading
+  scheduleTrackPersist(track, startAt, autoPlay);
 
-  // Persist last played track & queue
-  setSetting('lastTrackId', track.id).catch(() => {});
-  setSetting('lastQueueIds', state.queue.slice(0, 200)).catch(() => {});
-  setSetting('lastPosition', startAt).catch(() => {});
-
-  updateNowPlayingMeta(track, cachedCover ?? undefined);
-  renderLyricsView(track);
-  renderTrackListsHighlight();
-  if ($('#queue-dialog').open) renderQueueSheet();
+  if (document.hidden) {
+    // Screen is locked: skip heavy foreground DOM updates and sync cleanly upon unlock
+    state.bgPendingUiSync = true;
+  } else {
+    state.bgPendingUiSync = false;
+    document.documentElement.style.setProperty('--track-accent', track.accentColor || '#ff3b8d');
+    updateNowPlayingMeta(track, cachedCover ?? undefined);
+    renderLyricsView(track);
+    renderTrackListsHighlight();
+    if ($('#queue-dialog').open) renderQueueSheet();
+  }
 
   if (playPromise) {
     // Playback already kicked off synchronously; fetch full cover in parallel if not cached yet
     if (track.hasCover && !cachedCover) {
       getFullCoverUrl(track).then((url) => {
         if (url && getCurrentTrack()?.id === track.id) {
-          updateNowPlayingMeta(track, url);
+          if (!document.hidden) updateNowPlayingMeta(track, url);
           engine.setArtwork(track, url);
         }
       });
     }
     await playPromise;
   } else {
-    // Cold first load when SW isn't active yet: fetch audio + cover from IndexedDB
+    // Cold first load when neither SW nor preloaded blob is available yet
     const [blob, coverUrl] = await Promise.all([
       getTrackAudioBlob(track.id),
       getFullCoverUrl(track)
@@ -821,35 +905,12 @@ async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
       return;
     }
     if (getCurrentTrack()?.id !== track.id) return;
-    updateNowPlayingMeta(track, coverUrl);
+    if (!document.hidden) updateNowPlayingMeta(track, coverUrl);
     await engine.loadTrack(track, blob, { autoPlay, startAt, artworkUrl: coverUrl });
   }
 
-  // Preload upcoming track while still active
-  preloadNextTrack().catch(() => {});
-
-  if (autoPlay) {
-    if (track.sessionOnly) {
-      track.playCount = (track.playCount || 0) + 1;
-      track.lastPlayedAt = Date.now();
-      state.dirtyViews.playlists = true;
-      if (state.sortBy === 'plays-desc') state.dirtyViews.library = true;
-      if (state.activeTab === 'playlists') renderSmartPlaylistCounts();
-    } else {
-      const updated = await updateTrackMeta(track.id, {
-        playCount: (track.playCount || 0) + 1,
-        lastPlayedAt: Date.now()
-      });
-      if (updated) {
-        state.trackMap.set(track.id, updated);
-        const idx = state.tracks.findIndex((t) => t.id === track.id);
-        if (idx >= 0) state.tracks[idx] = updated;
-        state.dirtyViews.playlists = true;
-        if (state.sortBy === 'plays-desc') state.dirtyViews.library = true;
-        if (state.activeTab === 'playlists') renderSmartPlaylistCounts();
-      }
-    }
-  }
+  // Pre-warm both next & previous tracks for instant Lock Screen Next/Back
+  preloadAdjacentTracks().catch(() => {});
 }
 
 async function nextTrack(fromEnded = false) {
@@ -902,6 +963,7 @@ function toggleShuffle() {
   }
   updateTransportButtons();
   renderQueueSheet();
+  preloadAdjacentTracks().catch(() => {});
   showToast(state.shuffle ? 'Đã bật trộn bài' : 'Đã tắt trộn bài');
 }
 
@@ -3038,7 +3100,7 @@ function bindEvents() {
         }
         state.coverCache.delete(tid);
         evictSwAudioCache(tid);
-        clearPreloadedNext();
+        clearPreloadedTracks();
         await loadLibraryData();
         if (wasCurrent) {
           engine.pause();
@@ -3372,7 +3434,7 @@ function bindEvents() {
       state.sessionBlobs.clear();
       state.coverCache.clear();
       evictSwAudioCache(null);
-      clearPreloadedNext();
+      clearPreloadedTracks();
       state.queue = [];
       state.originalQueue = [];
       state.queueIndex = -1;
@@ -3399,12 +3461,12 @@ function bindEvents() {
   engine.addEventListener('pause', () => {
     updatePlayStateUI();
     if (engine.currentTime > 0) setSetting('lastPosition', engine.currentTime).catch(() => {});
-    // Free cached ArrayBuffer inside Service Worker if paused for 2 minutes
+    // Only evict SW cache if paused while foregrounded for 5 minutes (keeps paused track warm for Lock Screen Play!)
     if (swIdleEvictTimer) clearTimeout(swIdleEvictTimer);
     swIdleEvictTimer = setTimeout(() => {
       swIdleEvictTimer = null;
-      if (!engine.isPlaying) evictSwAudioCache(null);
-    }, 120000);
+      if (!engine.isPlaying && !document.hidden) evictSwAudioCache(null);
+    }, 300000);
   });
   engine.addEventListener('timeupdate', (e) => updateTimeUI(e.detail.currentTime, e.detail.duration));
   engine.addEventListener('loadedmetadata', (e) => updateTimeUI(engine.currentTime, e.detail.duration));
@@ -3417,10 +3479,20 @@ function bindEvents() {
     showToast('Hẹn giờ tắt nhạc đã kích hoạt — Chúc bạn ngủ ngon!');
   });
   engine.addEventListener('error', async () => {
-    // Graceful fallback to IndexedDB Blob if SW offline-audio stream fails
+    // Graceful fallback to Blob URL if SW offline-audio stream fails (synchronous first if preloaded!)
     const cur = getCurrentTrack();
     if (cur && engine.currentSourceUrl && engine.currentSourceUrl.includes('/offline-audio/')) {
       state.swAudioReady = false;
+      const pre = state.preloadedTracks.get(cur.id);
+      if (pre?.objectUrl) {
+        state.preloadedTracks.delete(cur.id);
+        await engine.loadTrackUrl(cur, pre.objectUrl, {
+          autoPlay: true,
+          artworkUrl: pre.coverUrl || state.coverCache.get(cur.id) || null,
+          isBlob: true
+        });
+        return;
+      }
       const blob = await getTrackAudioBlob(cur.id).catch(() => null);
       if (blob && getCurrentTrack()?.id === cur.id) {
         const coverUrl = await getFullCoverUrl(cur);
@@ -3428,7 +3500,9 @@ function bindEvents() {
         return;
       }
     }
-    showToast('Không thể phát định dạng tệp âm thanh này trên trình duyệt hiện tại');
+    if (!document.hidden) {
+      showToast('Không thể phát định dạng tệp âm thanh này trên trình duyệt hiện tại');
+    }
   });
 
   // Save position on exit
@@ -3440,7 +3514,14 @@ function bindEvents() {
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
-      if (getCurrentTrack()) updateTimeUI(engine.currentTime, engine.duration, true);
+      if (state.bgPendingUiSync) {
+        state.bgPendingUiSync = false;
+        syncForegroundTrackUI();
+      }
+      if (getCurrentTrack()) {
+        updatePlayStateUI();
+        updateTimeUI(engine.currentTime, engine.duration, true);
+      }
       syncSleepTimerUI(true);
     }
   });

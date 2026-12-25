@@ -43,10 +43,15 @@ export class AudioEngine extends EventTarget {
     // iOS Safari ignores audio.volume (hardware buttons only) — detect it once
     this.canSetVolume = AudioEngine.detectVolumeSupport();
 
-    // iOS autoplay unlock state
+    // iOS autoplay unlock & background transition state
+    this.isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
     this.activated = false;
     this._unlocking = false;
+    this._switching = false;
+    this._switchTimer = null;
     this._loadToken = 0;
+    this._preEndToken = -1;
     this.artworkUrl = null;
 
     // Sleep timer state
@@ -64,13 +69,14 @@ export class AudioEngine extends EventTarget {
     this._bindAudioEvents(this.audio);
     this._bindMediaSession();
 
-    // Auto-resume AudioContext when returning to foreground on iPhone
+    // Keep audio session & Lock Screen controls alive both when locking screen and on return
     document.addEventListener('visibilitychange', () => {
-      if (this.audioCtx && this.audioCtx.state === 'suspended' && !this.audio.paused) {
+      if (this.audioCtx && (this.audioCtx.state === 'suspended' || this.audioCtx.state === 'interrupted') && !this.audio.paused) {
         this.audioCtx.resume().catch(() => {});
       }
-      if (!document.hidden && this.currentTrack) {
+      if (this.currentTrack && (!this.audio.paused || !document.hidden)) {
         this._setPlaybackAudioSession();
+        this._bindMediaSession();
         this._updateMediaSessionPlaybackState();
       }
     });
@@ -176,6 +182,14 @@ export class AudioEngine extends EventTarget {
     return AudioEngine._silent;
   }
 
+  _clearSwitching() {
+    this._switching = false;
+    if (this._switchTimer) {
+      clearTimeout(this._switchTimer);
+      this._switchTimer = null;
+    }
+  }
+
   _cancelSuspendAudioCtx() {
     if (this._suspendTimer) {
       clearTimeout(this._suspendTimer);
@@ -185,7 +199,8 @@ export class AudioEngine extends EventTarget {
 
   _scheduleSuspendAudioCtx() {
     this._cancelSuspendAudioCtx();
-    if (!this.audioCtx || this.audioCtx.state !== 'running') return;
+    // Never auto-suspend AudioContext on iOS: WebKit blocks resume() from Lock Screen
+    if (this.isIOS || !this.audioCtx || this.audioCtx.state !== 'running') return;
     this._suspendTimer = setTimeout(() => {
       this._suspendTimer = null;
       if (this.audio.paused && this.audioCtx && this.audioCtx.state === 'running') {
@@ -199,7 +214,7 @@ export class AudioEngine extends EventTarget {
       if (el !== this.audio || this._unlocking) return;
       this._cancelSuspendAudioCtx();
       this._setPlaybackAudioSession();
-      if (this.audioCtx && this.audioCtx.state === 'suspended') {
+      if (this.audioCtx && (this.audioCtx.state === 'suspended' || this.audioCtx.state === 'interrupted')) {
         this.audioCtx.resume().catch(() => {});
       }
       this._bindMediaSession();
@@ -210,6 +225,7 @@ export class AudioEngine extends EventTarget {
 
     el.addEventListener('playing', () => {
       if (el !== this.audio || this._unlocking) return;
+      this._clearSwitching();
       this._cancelSuspendAudioCtx();
       // Re-bind on 'playing' so iOS Safari Lock Screen binds previoustrack/nexttrack after media activates
       this._setPlaybackAudioSession();
@@ -219,7 +235,7 @@ export class AudioEngine extends EventTarget {
     });
 
     el.addEventListener('pause', () => {
-      if (el !== this.audio || this._unlocking) return;
+      if (el !== this.audio || this._unlocking || this._switching) return;
       this._scheduleSuspendAudioCtx();
       this._updateMediaSessionPlaybackState();
       this._emit('pause');
@@ -228,15 +244,35 @@ export class AudioEngine extends EventTarget {
     el.addEventListener('timeupdate', () => {
       if (el !== this.audio || this._unlocking) return;
       const t = this.audio.currentTime;
+      const dur = this.duration;
       // Handle A-B loop
       if (this.loopA !== null && this.loopB !== null && this.loopB > this.loopA + 0.3) {
         if (t >= this.loopB) {
           this.audio.currentTime = this.loopA;
         }
+      } else if (
+        document.hidden &&
+        !this.audio.paused &&
+        this.currentTrack &&
+        this._preEndToken !== this._loadToken &&
+        Number.isFinite(dur) && dur > 5 &&
+        dur - t <= 0.35 && dur - t > 0
+      ) {
+        // Proactive pre-end transition while screen is locked: prevents iOS WebKit
+        // from tearing down the background audio session when a track hits natural 'ended'.
+        this._preEndToken = this._loadToken;
+        if (this.sleepTimerMode === 'end-of-track') {
+          this.clearSleepTimer();
+          this.pause();
+          this._emit('sleeptimer-triggered');
+        } else {
+          this._emit('ended');
+        }
+        return;
       }
       this._emit('timeupdate', {
         currentTime: this.audio.currentTime,
-        duration: this.duration
+        duration: dur
       });
     });
 
@@ -254,6 +290,7 @@ export class AudioEngine extends EventTarget {
 
     el.addEventListener('ended', () => {
       if (el !== this.audio || this._unlocking || !this.currentTrack) return;
+      if (this._preEndToken === this._loadToken) return; // already transitioned proactively
       if (this.sleepTimerMode === 'end-of-track') {
         this.clearSleepTimer();
         this.pause();
@@ -265,6 +302,7 @@ export class AudioEngine extends EventTarget {
 
     el.addEventListener('error', () => {
       if (el !== this.audio || this._unlocking || !this.currentSourceUrl) return;
+      this._clearSwitching();
       this._emit('error', { error: this.audio.error });
     });
   }
@@ -280,12 +318,28 @@ export class AudioEngine extends EventTarget {
       }
     };
 
+    const keepSessionWarm = () => {
+      this._setPlaybackAudioSession();
+      if (this.audioCtx && (this.audioCtx.state === 'suspended' || this.audioCtx.state === 'interrupted')) {
+        this.audioCtx.resume().catch(() => {});
+      }
+    };
+
     // Important for iOS Lock Screen: DO NOT register 'seekbackward' or 'seekforward'
     // (not even with null), otherwise WebKit shows 10s skip buttons instead of Previous/Next track!
-    safeAction('play', () => this.play());
+    safeAction('play', () => {
+      keepSessionWarm();
+      this.play();
+    });
     safeAction('pause', () => this.pause());
-    safeAction('previoustrack', () => this._emit('action-prev'));
-    safeAction('nexttrack', () => this._emit('action-next'));
+    safeAction('previoustrack', () => {
+      keepSessionWarm();
+      this._emit('action-prev');
+    });
+    safeAction('nexttrack', () => {
+      keepSessionWarm();
+      this._emit('action-next');
+    });
     safeAction('seekto', (details) => {
       if (typeof details?.seekTime === 'number') {
         this.seek(details.seekTime);
@@ -302,13 +356,17 @@ export class AudioEngine extends EventTarget {
     try {
       const artwork = [];
       if (artworkUrl) {
-        artwork.push({ src: artworkUrl, sizes: '512x512', type: 'image/jpeg' });
-      } else {
-        artwork.push(
-          { src: new URL('./icons/icon-192.png', window.location.href).href, sizes: '192x192', type: 'image/png' },
-          { src: new URL('./icons/icon-512.png', window.location.href).href, sizes: '512x512', type: 'image/png' }
-        );
+        const mime = artworkUrl.startsWith('data:image/webp')
+          ? 'image/webp'
+          : artworkUrl.startsWith('data:image/png')
+            ? 'image/png'
+            : 'image/jpeg';
+        artwork.push({ src: artworkUrl, sizes: '512x512', type: mime });
       }
+      artwork.push(
+        { src: new URL('./icons/icon-192.png', window.location.href).href, sizes: '192x192', type: 'image/png' },
+        { src: new URL('./icons/icon-512.png', window.location.href).href, sizes: '512x512', type: 'image/png' }
+      );
       navigator.mediaSession.metadata = new MediaMetadata({
         title: track.title || 'Aura Music',
         artist: track.artist || 'Nghệ sĩ chưa rõ',
@@ -368,12 +426,20 @@ export class AudioEngine extends EventTarget {
     }
   }
 
-  // Synchronous source loader: zero await between ended/tap and audio.play() (crucial for iOS background continuity!)
+  // Synchronous source loader: zero await between ended/tap/LockScreen and audio.play()
   loadTrackUrl(track, url, { autoPlay = true, startAt = 0, artworkUrl = null, isBlob = false } = {}) {
     this._loadToken++;
+    this._preEndToken = -1;
     this._unlocking = false;
     this._setPlaybackAudioSession();
     this.audio.muted = false;
+
+    // Guard against transient 'pause' event fired when swapping src during background track switches
+    this._clearSwitching();
+    if (autoPlay) {
+      this._switching = true;
+      this._switchTimer = setTimeout(() => { this._switching = false; this._switchTimer = null; }, 2500);
+    }
 
     const prevBlobUrl = this.currentObjectUrl;
     this.currentObjectUrl = isBlob ? url : null;
@@ -386,14 +452,18 @@ export class AudioEngine extends EventTarget {
     this.audio.src = url;
     this.audio.playbackRate = this.playbackRate;
     this._applyVolume(this.baseVolume);
+    this.audio.load();
 
     if (prevBlobUrl && prevBlobUrl !== url) {
       // Delay revoking previous blob slightly so iOS finishes releasing its old media buffer
-      setTimeout(() => URL.revokeObjectURL(prevBlobUrl), 1500);
+      setTimeout(() => URL.revokeObjectURL(prevBlobUrl), 2500);
     }
 
     this._bindMediaSession();
     this._updateMediaSessionMetadata(track);
+    if (autoPlay && 'mediaSession' in navigator) {
+      try { navigator.mediaSession.playbackState = 'playing'; } catch {}
+    }
 
     if (startAt > 0) {
       const targetEl = this.audio;
@@ -409,7 +479,6 @@ export class AudioEngine extends EventTarget {
     if (autoPlay) {
       return this.play();
     }
-    this.audio.load();
     return Promise.resolve(false);
   }
 
@@ -421,9 +490,10 @@ export class AudioEngine extends EventTarget {
   async play() {
     if (!this.audio.src || !this.currentSourceUrl) return false;
     this._setPlaybackAudioSession();
-    // Call play() first (synchronously within the gesture/ended tick); resume AudioContext in parallel
+    this._cancelSuspendAudioCtx();
+    // Call play() first (synchronously within the gesture/ended/MediaSession tick); resume AudioContext in parallel
     const playPromise = this.audio.play();
-    if (this.audioCtx && this.audioCtx.state === 'suspended') {
+    if (this.audioCtx && (this.audioCtx.state === 'suspended' || this.audioCtx.state === 'interrupted')) {
       this.audioCtx.resume().catch(() => {});
     }
     try {
@@ -431,6 +501,8 @@ export class AudioEngine extends EventTarget {
       this.activated = true;
       return true;
     } catch (err) {
+      this._clearSwitching();
+      this._updateMediaSessionPlaybackState();
       this._emit('play-blocked', { error: err });
       return false;
     }
@@ -489,7 +561,13 @@ export class AudioEngine extends EventTarget {
     if (!Ctx) return false;
 
     try {
+      this._setPlaybackAudioSession();
       this.audioCtx = new Ctx();
+      this.audioCtx.onstatechange = () => {
+        if (!this.audio.paused && this.audioCtx && (this.audioCtx.state === 'suspended' || this.audioCtx.state === 'interrupted')) {
+          this.audioCtx.resume().catch(() => {});
+        }
+      };
       this.sourceNode = this.audioCtx.createMediaElementSource(this.audio);
       this.filters = EQ_BANDS.map((band, i) => {
         const filter = this.audioCtx.createBiquadFilter();
