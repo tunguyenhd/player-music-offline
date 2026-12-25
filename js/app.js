@@ -28,7 +28,7 @@ import {
 } from './metadata.js';
 import { AudioEngine, EQ_BANDS, EQ_PRESETS } from './audio-engine.js';
 
-const APP_VERSION = '1.9.10';
+const APP_VERSION = '1.9.9';
 
 // Reuse a single locale collator for fast O(N log N) sorting
 const viCollator = new Intl.Collator('vi', { sensitivity: 'base', numeric: true });
@@ -377,15 +377,6 @@ function initIOSViewportAndFeatures() {
   }, { passive: false });
 }
 
-function updateLockDiagUI() {
-  const el = $('#lock-diag-text');
-  if (!el) return;
-  const mode = isStandaloneMode() ? 'PWA' : 'Safari';
-  const dsp = engine.dspActive ? 'ON' : 'OFF';
-  const trace = engine.getDiagTrace() || 'chưa phát';
-  el.textContent = `Màn hình khóa: ${mode} • hàng chờ ${state.queue.length} bài • DSP ${dsp} • [${trace}]`;
-}
-
 function updateVersionUI(swVersion = null) {
   const badge = $('#app-version-badge');
   if (badge) badge.textContent = `v${APP_VERSION}`;
@@ -416,11 +407,15 @@ function probeSwAudioSupport() {
     const timer = setTimeout(() => {
       state.swAudioReady = false;
       updateVersionUI(null);
-    }, 600);
+    }, 2500);
     channel.port1.onmessage = (e) => {
       clearTimeout(timer);
       state.swAudioReady = Boolean(e.data?.ok);
       updateVersionUI(e.data?.version || null);
+      if (state.swAudioReady && state.queue.length >= 2) {
+        warmSwAdjacentNow();
+        preloadAdjacentTracks().catch(() => {});
+      }
     };
     ctrl.postMessage({ type: 'PING_AUDIO_STREAM' }, [channel.port2]);
   } catch {
@@ -708,11 +703,6 @@ function getSwAudioUrl(trackId) {
   return `./offline-audio/${encodeURIComponent(trackId)}`;
 }
 
-function getSwCoverUrl(track) {
-  if (!track?.hasCover || track.sessionOnly || !canUseSwAudio()) return null;
-  return new URL(`./offline-cover/${encodeURIComponent(track.id)}`, window.location.href).href;
-}
-
 function evictSwAudioCache(trackId = null) {
   if (navigator.serviceWorker?.controller) {
     navigator.serviceWorker.controller.postMessage({ type: 'EVICT_AUDIO_CACHE', trackId });
@@ -723,6 +713,23 @@ function warmSwAudioCache(trackIds) {
   if (canUseSwAudio() && Array.isArray(trackIds) && trackIds.length) {
     navigator.serviceWorker.controller.postMessage({ type: 'WARM_AUDIO_CACHE', trackIds });
   }
+}
+
+function warmSwAdjacentNow() {
+  if (!canUseSwAudio() || state.queue.length < 1 || state.queueIndex < 0) return;
+  const curId = state.queue[state.queueIndex];
+  const ids = [curId];
+  if (state.queue.length >= 2) {
+    const nextId = state.queue[(state.queueIndex + 1) % state.queue.length];
+    const prevId = state.queue[(state.queueIndex - 1 + state.queue.length) % state.queue.length];
+    if (nextId && nextId !== curId) ids.push(nextId);
+    if (prevId && prevId !== curId && prevId !== nextId) ids.push(prevId);
+  }
+  const swIds = ids.filter((id) => {
+    const t = state.trackMap.get(id);
+    return t && !t.sessionOnly;
+  });
+  if (swIds.length) warmSwAudioCache(swIds);
 }
 
 function clearPreloadedTracks(keepIds = null) {
@@ -768,7 +775,7 @@ async function preloadAdjacentTracks() {
     if (swActive && (trackObj.fileSize || 0) > 25 * 1024 * 1024) continue;
 
     const blob = await getTrackAudioBlob(id).catch(() => null);
-    if (!blob) continue;
+    if (!blob || state.preloadedTracks.has(id)) continue;
     // Verify queue hasn't moved away while reading
     const nowNext = state.queue[(state.queueIndex + 1) % state.queue.length];
     const nowPrev = state.queue[(state.queueIndex - 1 + state.queue.length) % state.queue.length];
@@ -851,42 +858,40 @@ async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
   const sessionBlob = state.sessionBlobs.get(track.id) || null;
   const preloaded = state.preloadedTracks.get(track.id) || null;
   const useSw = !sessionBlob && canUseSwAudio();
-  // When screen is locked (document.hidden), prefer already-loaded RAM blob: URL over SW fetch
-  // so track switching NEVER waits on a suspended iOS Service Worker!
-  const preferPreloaded = Boolean(preloaded && (!useSw || document.hidden));
-  if (preferPreloaded) {
+  if (preloaded && !useSw) {
     state.preloadedTracks.delete(track.id);
   }
 
-  const swCoverUrl = getSwCoverUrl(track);
   const cachedCover = preloaded?.coverUrl || state.coverCache.get(track.id) || null;
-  const lockArtworkUrl = swCoverUrl || cachedCover;
   let playPromise = null;
 
   if (sessionBlob) {
     playPromise = engine.loadTrack(track, sessionBlob, {
       autoPlay,
       startAt,
-      artworkUrl: lockArtworkUrl
-    });
-  } else if (preferPreloaded) {
-    playPromise = engine.loadTrackUrl(track, preloaded.objectUrl, {
-      autoPlay,
-      startAt,
-      artworkUrl: lockArtworkUrl,
-      isBlob: true
+      artworkUrl: cachedCover
     });
   } else if (useSw) {
     playPromise = engine.loadTrackUrl(track, getSwAudioUrl(track.id), {
       autoPlay,
       startAt,
-      artworkUrl: lockArtworkUrl,
+      artworkUrl: cachedCover,
       isBlob: false
+    });
+  } else if (preloaded) {
+    playPromise = engine.loadTrackUrl(track, preloaded.objectUrl, {
+      autoPlay,
+      startAt,
+      artworkUrl: cachedCover,
+      isBlob: true
     });
   } else if (autoPlay) {
     // Only use muted silent-WAV unlock when an async IndexedDB read is genuinely required
     engine.unlock();
   }
+
+  // Synchronously warm SW 3-track RAM cache (cur + next + prev) in 0ms before screen can lock
+  warmSwAdjacentNow();
 
   // Defer IndexedDB writes (batched into 1 tx after 1.2s) so SQLite never stalls audio loading
   scheduleTrackPersist(track, startAt, autoPlay);
@@ -903,17 +908,15 @@ async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
     if ($('#queue-dialog').open) renderQueueSheet();
   }
 
-  // Start pre-warming BOTH next & previous tracks right away (don't wait behind playPromise
-  // so locking the screen immediately after tapping Play still has prev/next ready!)
-  setTimeout(() => preloadAdjacentTracks().catch(() => {}), 150);
-
   if (playPromise) {
+    // Pre-warm adjacent covers & Blob fallbacks in parallel (don't block behind playPromise)
+    preloadAdjacentTracks().catch(() => {});
     // Playback already kicked off synchronously; fetch full cover in parallel if not cached yet
     if (track.hasCover && !cachedCover) {
       getFullCoverUrl(track).then((url) => {
         if (url && getCurrentTrack()?.id === track.id) {
           if (!document.hidden) updateNowPlayingMeta(track, url);
-          if (!swCoverUrl) engine.setArtwork(track, url);
+          engine.setArtwork(track, url);
         }
       });
     }
@@ -930,7 +933,7 @@ async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
     }
     if (getCurrentTrack()?.id !== track.id) return;
     if (!document.hidden) updateNowPlayingMeta(track, coverUrl);
-    await engine.loadTrack(track, blob, { autoPlay, startAt, artworkUrl: swCoverUrl || coverUrl });
+    await engine.loadTrack(track, blob, { autoPlay, startAt, artworkUrl: coverUrl });
     preloadAdjacentTracks().catch(() => {});
   }
 }
@@ -1050,7 +1053,6 @@ function switchTab(tabName) {
   if (tabName === 'settings') {
     updateStorageDisplay();
     syncSavePathUI();
-    updateLockDiagUI();
   }
   $('#main-content').scrollTop = 0;
 }
@@ -2510,7 +2512,13 @@ function bindEvents() {
       const clickedTrack = list[idx];
       const cur = getCurrentTrack();
       if (cur && clickedTrack && cur.id === clickedTrack.id) {
+        const willPlay = !engine.isPlaying;
+        if (willPlay) {
+          ensureSavedDspActive();
+          warmSwAdjacentNow();
+        }
         await engine.togglePlay();
+        if (willPlay && engine.isPlaying) preloadAdjacentTracks().catch(() => {});
       } else {
         await startQueue(list.map((t) => t.id), idx, label, { autoPlay: true });
       }
@@ -2682,7 +2690,6 @@ function bindEvents() {
 
       const triggered = !cancelled && (Math.abs(dx) >= 52 || (Math.abs(dx) >= 26 && velocity > 0.32));
       if (triggered) {
-        engine.unlock();
         if (dx < 0) {
           animateTrackSwitch(-1, () => nextTrack(false));
         } else {
@@ -2747,8 +2754,13 @@ function bindEvents() {
   }, { passive: true });
 
   $('#btn-mini-play').addEventListener('click', () => {
-    ensureSavedDspActive();
+    const willPlay = !engine.isPlaying;
+    if (willPlay) {
+      ensureSavedDspActive();
+      warmSwAdjacentNow();
+    }
     engine.togglePlay();
+    if (willPlay) preloadAdjacentTracks().catch(() => {});
   });
   $('#btn-mini-next').addEventListener('click', () => nextTrack(false));
 
@@ -2766,8 +2778,13 @@ function bindEvents() {
   });
 
   $('#btn-play-pause').addEventListener('click', () => {
-    ensureSavedDspActive();
+    const willPlay = !engine.isPlaying;
+    if (willPlay) {
+      ensureSavedDspActive();
+      warmSwAdjacentNow();
+    }
     engine.togglePlay();
+    if (willPlay) preloadAdjacentTracks().catch(() => {});
   });
   $('#btn-next').addEventListener('click', () => nextTrack(false));
   $('#btn-prev').addEventListener('click', () => prevTrack());
@@ -3546,7 +3563,6 @@ function bindEvents() {
         updateTimeUI(engine.currentTime, engine.duration, true);
       }
       syncSleepTimerUI(true);
-      if (state.activeTab === 'settings') updateLockDiagUI();
     }
   });
 
@@ -3661,7 +3677,6 @@ async function init() {
     let q = Array.isArray(lastQueueIds) && lastQueueIds.length
       ? lastQueueIds.filter((id) => state.trackMap.has(id))
       : state.tracks.map((t) => t.id);
-    // If saved queue had only 1 track but library now has more, expand to full library so Next/Back always works
     if (q.length < 2 && state.tracks.length >= 2) {
       q = state.tracks.map((t) => t.id);
     }
@@ -3671,7 +3686,6 @@ async function init() {
     state.queueIndex = idx;
     await playAtQueueIndex(idx, { autoPlay: false, startAt: Number(lastPosition) || 0 });
   }
-  updateLockDiagUI();
 
   // Migrate covers from older databases in the background (non-blocking)
   setTimeout(() => backfillThumbnails().catch(() => {}), 600);

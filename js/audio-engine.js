@@ -52,6 +52,14 @@ export class AudioEngine extends EventTarget {
     this._switchTimer = null;
     this._loadToken = 0;
     this._preEndToken = -1;
+    this._msBound = false;
+    this._msStabilizedToken = -1;
+    this._msStabilizeTimer = null;
+    this._msRebindTimer = null;
+    this._msPendingRebind = false;
+    this._playingStartTime = 0;
+    this._playingAtMs = 0;
+    this._lastPosSyncAt = 0;
     this.artworkUrl = null;
 
     // Sleep timer state
@@ -67,32 +75,39 @@ export class AudioEngine extends EventTarget {
 
     this._setPlaybackAudioSession();
     this._bindAudioEvents(this.audio);
-    this._msBound = false;
-    this._diagEvents = [];
 
-    // Keep audio session & Lock Screen controls alive on visibility transitions (never re-bind handlers while hidden)
+    // Keep audio session & Lock Screen controls alive across lock/unlock & foreground transitions
     document.addEventListener('visibilitychange', () => {
-      this._logDiag(document.hidden ? 'hide' : 'show');
       if (this.audioCtx && (this.audioCtx.state === 'suspended' || this.audioCtx.state === 'interrupted') && !this.audio.paused) {
         this.audioCtx.resume().catch(() => {});
       }
-      if (this.currentTrack && !this.audio.paused) {
+      if (document.hidden && this._msPendingRebind) {
+        // Never leave MediaSession handlers cleared if screen locks during a 2-step flush
+        this._clearMediaSessionRebindTimer();
+        this._bindMediaSession();
+      }
+      if (!this.currentTrack) return;
+      if (!this.audio.paused) {
         this._setPlaybackAudioSession();
-        this._updateMediaSessionPlaybackState();
-      } else if (!document.hidden && this.currentTrack) {
+        if (!document.hidden) {
+          this._flushMediaSessionRemoteCommands();
+        } else {
+          this._bindMediaSession();
+          this._updateMediaSessionMetadata(this.currentTrack);
+          this._updateMediaSessionPlaybackState();
+        }
+      } else if (!document.hidden && this._msBound) {
         this._setPlaybackAudioSession();
         this._updateMediaSessionPlaybackState();
       }
     });
-  }
 
-  _logDiag(tag) {
-    this._diagEvents.push(tag);
-    if (this._diagEvents.length > 8) this._diagEvents.shift();
-  }
-
-  getDiagTrace() {
-    return this._diagEvents.join('→');
+    window.addEventListener('pageshow', (e) => {
+      if (e.persisted && this.currentTrack && !this.audio.paused) {
+        this._setPlaybackAudioSession();
+        this._flushMediaSessionRemoteCommands();
+      }
+    });
   }
 
   _setupAudioElement(el) {
@@ -203,6 +218,65 @@ export class AudioEngine extends EventTarget {
     }
   }
 
+  _clearMediaSessionRebindTimer() {
+    if (this._msRebindTimer) {
+      clearTimeout(this._msRebindTimer);
+      this._msRebindTimer = null;
+    }
+    this._msPendingRebind = false;
+  }
+
+  _clearMediaSessionTimers() {
+    if (this._msStabilizeTimer) {
+      clearTimeout(this._msStabilizeTimer);
+      this._msStabilizeTimer = null;
+    }
+    this._clearMediaSessionRebindTimer();
+  }
+
+  // Force iOS WebKit's RemoteCommandListener (m_supportedCommands) to flush fresh
+  // Next/Prev registrations to MPRemoteCommandCenter AFTER AVAudioSession is live.
+  _flushMediaSessionRemoteCommands() {
+    if (!('mediaSession' in navigator) || !this.currentTrack || this.audio.paused) return;
+    this._setPlaybackAudioSession();
+    const ms = navigator.mediaSession;
+    if (document.hidden) {
+      // Synchronous toggle (no timer while hidden) so handlers can never be left null on lock
+      this._clearMediaSessionRebindTimer();
+      try { ms.setActionHandler('previoustrack', null); } catch {}
+      try { ms.setActionHandler('nexttrack', null); } catch {}
+      this._bindMediaSession();
+      this._updateMediaSessionMetadata(this.currentTrack);
+      this._updateMediaSessionPlaybackState();
+      return;
+    }
+    this._clearMediaSessionRebindTimer();
+    const token = this._loadToken;
+    this._msPendingRebind = true;
+    try { ms.setActionHandler('previoustrack', null); } catch {}
+    try { ms.setActionHandler('nexttrack', null); } catch {}
+    this._msRebindTimer = setTimeout(() => {
+      this._msRebindTimer = null;
+      this._msPendingRebind = false;
+      if (this._loadToken !== token || !this.currentTrack) return;
+      this._setPlaybackAudioSession();
+      this._bindMediaSession();
+      this._updateMediaSessionMetadata(this.currentTrack);
+      this._updateMediaSessionPlaybackState();
+    }, 50);
+  }
+
+  _stabilizeMediaSessionForCurrentTrack() {
+    if (this._msStabilizedToken === this._loadToken) return;
+    if (this._msStabilizeTimer) {
+      clearTimeout(this._msStabilizeTimer);
+      this._msStabilizeTimer = null;
+    }
+    if (!this.currentTrack || this.audio.paused) return;
+    this._msStabilizedToken = this._loadToken;
+    this._flushMediaSessionRemoteCommands();
+  }
+
   _cancelSuspendAudioCtx() {
     if (this._suspendTimer) {
       clearTimeout(this._suspendTimer);
@@ -230,10 +304,10 @@ export class AudioEngine extends EventTarget {
       if (this.audioCtx && (this.audioCtx.state === 'suspended' || this.audioCtx.state === 'interrupted')) {
         this.audioCtx.resume().catch(() => {});
       }
-      this._bindMediaSession();
-      this._updateMediaSessionMetadata(this.currentTrack);
-      this._updateMediaSessionPlaybackState();
-      this._logDiag('play');
+      if (this._msBound) {
+        this._updateMediaSessionMetadata(this.currentTrack);
+        this._updateMediaSessionPlaybackState();
+      }
       this._emit('play');
     });
 
@@ -241,19 +315,32 @@ export class AudioEngine extends EventTarget {
       if (el !== this.audio || this._unlocking) return;
       this._clearSwitching();
       this._cancelSuspendAudioCtx();
-      // Bind/refresh MediaSession strictly while actively playing (required by iOS WebKit)
+      this._playingStartTime = this.audio.currentTime || 0;
+      this._playingAtMs = Date.now();
+      // First MediaSession bind happens on 'playing' (after iOS AVAudioSession & audio output activate)
       this._setPlaybackAudioSession();
+      this._clearMediaSessionRebindTimer();
       this._bindMediaSession();
       this._updateMediaSessionMetadata(this.currentTrack);
       this._updateMediaSessionPlaybackState();
-      this._logDiag('playing');
+      if (this._msStabilizedToken !== this._loadToken) {
+        if (this._msStabilizeTimer) clearTimeout(this._msStabilizeTimer);
+        const token = this._loadToken;
+        this._msStabilizeTimer = setTimeout(() => {
+          this._msStabilizeTimer = null;
+          if (this._loadToken === token) this._stabilizeMediaSessionForCurrentTrack();
+        }, 350);
+      }
     });
 
     el.addEventListener('pause', () => {
       if (el !== this.audio || this._unlocking || this._switching) return;
+      if (this._msPendingRebind) {
+        this._clearMediaSessionRebindTimer();
+        this._bindMediaSession();
+      }
       this._scheduleSuspendAudioCtx();
       this._updateMediaSessionPlaybackState();
-      this._logDiag('pause');
       this._emit('pause');
     });
 
@@ -261,6 +348,20 @@ export class AudioEngine extends EventTarget {
       if (el !== this.audio || this._unlocking) return;
       const t = this.audio.currentTime;
       const dur = this.duration;
+      if (!this.audio.paused && this.currentTrack) {
+        // Trigger one-shot stabilization flush once at least 0.15s of real audio has elapsed since 'playing'
+        if (
+          this._msStabilizedToken !== this._loadToken &&
+          this._playingAtMs > 0 &&
+          Number.isFinite(this.audio.duration) &&
+          this.audio.duration > 0 &&
+          (Math.abs(t - this._playingStartTime) >= 0.15 || Date.now() - this._playingAtMs >= 300)
+        ) {
+          this._stabilizeMediaSessionForCurrentTrack();
+        } else if (Date.now() - this._lastPosSyncAt >= 5000) {
+          this._updatePositionState();
+        }
+      }
       // Handle A-B loop
       if (this.loopA !== null && this.loopB !== null && this.loopB > this.loopA + 0.3) {
         if (t >= this.loopB) {
@@ -294,13 +395,17 @@ export class AudioEngine extends EventTarget {
 
     el.addEventListener('loadedmetadata', () => {
       if (el !== this.audio || this._unlocking) return;
-      this._updatePositionState();
+      if (!this.audio.paused) {
+        this._updatePositionState();
+      }
       this._emit('loadedmetadata', { duration: this.duration });
     });
 
     el.addEventListener('durationchange', () => {
       if (el !== this.audio) return;
-      this._updatePositionState();
+      if (!this.audio.paused) {
+        this._updatePositionState();
+      }
     });
 
     el.addEventListener('ended', () => {
@@ -318,7 +423,6 @@ export class AudioEngine extends EventTarget {
     el.addEventListener('error', () => {
       if (el !== this.audio || this._unlocking || !this.currentSourceUrl) return;
       this._clearSwitching();
-      this._logDiag(`err:${this.audio.error?.code || '?'}`);
       this._emit('error', { error: this.audio.error });
     });
   }
@@ -342,23 +446,17 @@ export class AudioEngine extends EventTarget {
     };
 
     // Important for iOS Lock Screen: DO NOT register 'seekbackward', 'seekforward', or 'stop'
-    // — keeping strictly play/pause/previoustrack/nexttrack/seekto avoids iOS command conflicts!
+    // — keeping strictly play/pause/previoustrack/nexttrack/seekto prevents 10s-skip fallback & command conflicts!
     safeAction('play', () => {
-      this._logDiag('ms:play');
       keepSessionWarm();
       this.play();
     });
-    safeAction('pause', () => {
-      this._logDiag('ms:pause');
-      this.pause();
-    });
+    safeAction('pause', () => this.pause());
     safeAction('previoustrack', () => {
-      this._logDiag('ms:prev');
       keepSessionWarm();
       this._emit('action-prev');
     });
     safeAction('nexttrack', () => {
-      this._logDiag('ms:next');
       keepSessionWarm();
       this._emit('action-next');
     });
@@ -368,6 +466,7 @@ export class AudioEngine extends EventTarget {
       }
     });
     this._msBound = true;
+    this._msPendingRebind = false;
   }
 
   _updateMediaSessionMetadata(track, artworkUrl = this.artworkUrl) {
@@ -418,6 +517,7 @@ export class AudioEngine extends EventTarget {
           playbackRate: this.audio.playbackRate || 1,
           position: pos
         });
+        this._lastPosSyncAt = Date.now();
       } catch {
         // Ignore
       }
@@ -440,8 +540,9 @@ export class AudioEngine extends EventTarget {
 
   setArtwork(track, url) {
     this.artworkUrl = url || null;
-    if (track && this.currentTrack && track.id === this.currentTrack.id) {
+    if (track && this.currentTrack && track.id === this.currentTrack.id && (this._msBound || !this.audio.paused)) {
       this._updateMediaSessionMetadata(track, this.artworkUrl);
+      this._updateMediaSessionPlaybackState();
     }
   }
 
@@ -449,6 +550,9 @@ export class AudioEngine extends EventTarget {
   loadTrackUrl(track, url, { autoPlay = true, startAt = 0, artworkUrl = null, isBlob = false } = {}) {
     this._loadToken++;
     this._preEndToken = -1;
+    this._msStabilizedToken = -1;
+    this._playingAtMs = 0;
+    this._clearMediaSessionTimers();
     this._unlocking = false;
     this._setPlaybackAudioSession();
     this.audio.muted = false;
@@ -471,17 +575,20 @@ export class AudioEngine extends EventTarget {
     this.audio.src = url;
     this.audio.playbackRate = this.playbackRate;
     this._applyVolume(this.baseVolume);
-    this.audio.load();
-    this._logDiag(isBlob ? 'load:blob' : 'load:sw');
 
     if (prevBlobUrl && prevBlobUrl !== url) {
       // Delay revoking previous blob slightly so iOS finishes releasing its old media buffer
       setTimeout(() => URL.revokeObjectURL(prevBlobUrl), 2500);
     }
 
-    this._updateMediaSessionMetadata(track);
-    if (autoPlay && 'mediaSession' in navigator) {
-      try { navigator.mediaSession.playbackState = 'playing'; } catch {}
+    if (autoPlay) {
+      if (this._msBound) {
+        this._bindMediaSession();
+      }
+      this._updateMediaSessionMetadata(track);
+      if ('mediaSession' in navigator) {
+        try { navigator.mediaSession.playbackState = 'playing'; } catch {}
+      }
     }
 
     if (startAt > 0) {
@@ -498,6 +605,7 @@ export class AudioEngine extends EventTarget {
     if (autoPlay) {
       return this.play();
     }
+    this.audio.load();
     return Promise.resolve(false);
   }
 
@@ -508,6 +616,7 @@ export class AudioEngine extends EventTarget {
 
   async play() {
     if (!this.audio.src || !this.currentSourceUrl) return false;
+    const token = this._loadToken;
     this._setPlaybackAudioSession();
     this._cancelSuspendAudioCtx();
     // Call play() first (synchronously within the gesture/ended/MediaSession tick); resume AudioContext in parallel
@@ -520,9 +629,12 @@ export class AudioEngine extends EventTarget {
       this.activated = true;
       return true;
     } catch (err) {
+      // Ignore superseded play() rejections (e.g. rapid Next/Back track switches on Lock Screen)
+      if (token !== this._loadToken || err?.name === 'AbortError') {
+        return false;
+      }
       this._clearSwitching();
       this._updateMediaSessionPlaybackState();
-      this._logDiag(`blk:${err?.name || 'err'}`);
       this._emit('play-blocked', { error: err });
       return false;
     }
@@ -628,6 +740,10 @@ export class AudioEngine extends EventTarget {
     const wasPlaying = this.isPlaying;
     const savedTime = this.currentTime;
     const savedSrc = this.currentSourceUrl;
+    this._loadToken++;
+    this._msStabilizedToken = -1;
+    this._playingAtMs = 0;
+    this._clearMediaSessionTimers();
 
     try {
       this.audio.pause();
