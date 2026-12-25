@@ -344,7 +344,7 @@
             <progress id="dl-progress-bar" max="100" value="0"></progress>
             <div id="dl-ready-actions" class="dl-ready-actions" hidden>
               <button type="button" id="btn-dl-save-now" class="btn btn--accent btn--sm btn--flex">Lưu vào Tệp</button>
-              <button type="button" id="btn-dl-play-temp" class="btn btn--surface btn--sm">Phát thử</button>
+              <button type="button" id="btn-dl-play-temp" class="btn btn--surface btn--sm">Thêm &amp; phát</button>
             </div>
             <div id="dl-error-actions" class="dl-ready-actions" hidden>
               <a href="https://en.loader.to/4/" target="_blank" rel="noopener noreferrer" id="btn-dl-error-fallback" data-dl-fallback-link class="btn btn--surface btn--sm btn--full">Mở nguồn dự phòng en.loader.to ↗</a>
@@ -461,14 +461,6 @@
               </div>
             </div>
 
-            <div class="setting-row">
-              <label for="session-only-toggle" class="setting-label-wrap">
-                <span class="setting-title">Chỉ phát từ Tệp (không lưu vào DB)</span>
-                <span class="setting-desc">Khi chọn tệp nhạc từ máy sẽ phát trực tiếp trong RAM (0 MB vào IndexedDB). Tắt đi nếu muốn lưu offline sẵn trong app.</span>
-              </label>
-              <input id="session-only-toggle" type="checkbox" switch class="ios-switch">
-            </div>
-
             <div class="setting-row setting-row--stack">
               <div class="form-field">
                 <label for="dl-api-url">URL Backend / Cloudflare Worker (cho tab Tải nhạc)</label>
@@ -533,7 +525,7 @@
           <div class="settings-card">
             <div class="setting-row">
               <div>
-                <p class="setting-title">Aura Music <span id="app-version-badge" class="accent-pill">v1.9.13</span></p>
+                <p class="setting-title">Aura Music <span id="app-version-badge" class="accent-pill">v1.9.14</span></p>
                 <p id="sw-version-text" class="setting-desc">Service Worker: đang kiểm tra...</p>
               </div>
               <button type="button" id="btn-check-update" class="btn btn--surface btn--sm">Cập nhật</button>

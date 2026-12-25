@@ -28,7 +28,7 @@ import {
 } from './metadata.js';
 import { AudioEngine, EQ_BANDS, EQ_PRESETS } from './audio-engine.js';
 
-const APP_VERSION = '1.9.13';
+const APP_VERSION = '1.9.14';
 
 // Reuse a single locale collator for fast O(N log N) sorting
 const viCollator = new Intl.Collator('vi', { sensitivity: 'base', numeric: true });
@@ -113,9 +113,6 @@ const state = {
   saveFolderHandle: null, // FileSystemDirectoryHandle (Desktop Chrome/Edge)
   saveFolderLabel: 'AuraMusic',
   saveFilenamePattern: 'artist-title', // 'artist-title' | 'title' | 'original'
-  sessionOnlyImport: false, // true -> play picked files in RAM without saving to IndexedDB
-  sessionTracks: [],
-  sessionBlobs: new Map(), // trackId -> Blob (RAM only)
   dlApiUrl: '',
   dlApiToken: '',
   dlFormat: 'mp3', // 'mp3' | 'm4a' | 'webm' | 'aac' | 'flac' | 'opus' | 'ogg' | 'wav' | '360' | '480' | '720' | '1080'
@@ -474,7 +471,7 @@ function initPWA() {
 
 // Data Loading & Refresh
 function applyLibraryData(dbTracks, playlists) {
-  state.tracks = [...state.sessionTracks, ...dbTracks].sort((a, b) => (b.dateAdded || 0) - (a.dateAdded || 0));
+  state.tracks = [...dbTracks].sort((a, b) => (b.dateAdded || 0) - (a.dateAdded || 0));
   state.trackMap = new Map(state.tracks.map((t) => [t.id, t]));
   state.playlists = playlists;
 
@@ -507,19 +504,17 @@ async function loadLibraryData() {
 }
 
 async function updateStorageDisplay() {
-  const dbTracks = state.tracks.filter((t) => !t.sessionOnly);
-  const { libraryBytes, usage, quota } = await getStorageInfo(dbTracks);
-  const sessionNote = state.sessionTracks.length ? ` (+${state.sessionTracks.length} phiên tạm)` : '';
-  $('#storage-usage-text').textContent = `${dbTracks.length} bài DB • ${formatBytes(libraryBytes)}${sessionNote}`;
+  const { libraryBytes, usage, quota } = await getStorageInfo(state.tracks);
+  $('#storage-usage-text').textContent = `${state.tracks.length} bài • ${formatBytes(libraryBytes)}`;
   const bar = $('#storage-bar');
   const desc = $('#storage-quota-text');
   if (quota && usage !== null) {
     const pct = Math.min(100, Math.max(1, Math.round((usage / quota) * 100)));
-    bar.value = dbTracks.length ? pct : 0;
+    bar.value = state.tracks.length ? pct : 0;
     desc.textContent = `Tổng dung lượng trình duyệt cấp: ${formatBytes(usage)} / ${formatBytes(quota)} (${pct}%)`;
   } else {
-    bar.value = dbTracks.length ? Math.min(100, Math.round((libraryBytes / (500 * 1024 * 1024)) * 100)) : 0;
-    desc.textContent = 'Các bài ở chế độ phiên tạm không chiếm dung lượng IndexedDB.';
+    bar.value = state.tracks.length ? Math.min(100, Math.round((libraryBytes / (500 * 1024 * 1024)) * 100)) : 0;
+    desc.textContent = 'Nhạc đã nhập được lưu trực tiếp trong bộ nhớ offline của ứng dụng trên thiết bị.';
   }
 }
 
@@ -744,9 +739,8 @@ function computeDuplicateGroups(tracks) {
     if (idxs.length < 2) continue;
     const isExact = Boolean(exactFlags[root]);
     const members = idxs.map((i) => tracks[i]).sort((a, b) => {
-      // Keep preferred "original" first: favorited -> non-session -> no copy suffix -> earliest dateAdded
+      // Keep preferred "original" first: favorited -> no copy suffix -> earliest dateAdded
       if (Boolean(a.isFavorite) !== Boolean(b.isFavorite)) return a.isFavorite ? -1 : 1;
-      if (Boolean(a.sessionOnly) !== Boolean(b.sessionOnly)) return a.sessionOnly ? 1 : -1;
       const aCopy = hasCopySuffix(a.fileName || '');
       const bCopy = hasCopySuffix(b.fileName || '');
       if (aCopy !== bCopy) return aCopy ? 1 : -1;
@@ -873,12 +867,7 @@ async function removeTracksByIds(trackIds) {
     const track = state.trackMap.get(tid);
     if (!track) continue;
     if (tid === curId) removedCurrent = true;
-    if (track.sessionOnly) {
-      state.sessionTracks = state.sessionTracks.filter((t) => t.id !== tid);
-      state.sessionBlobs.delete(tid);
-    } else {
-      await deleteTrack(tid);
-    }
+    await deleteTrack(tid);
     state.coverCache.delete(tid);
     evictSwAudioCache(tid);
   }
@@ -949,11 +938,7 @@ async function importFiles(fileList) {
   // an existing folder skips identical files in 0ms, while renamed copies (e.g. "A 2.mp3")
   // are still imported and flagged via the Duplicate Warning banner & list!
   const existingFileKeys = new Set();
-  const existingSourceTracks = state.sessionOnlyImport
-    ? state.tracks
-    : state.tracks.filter((t) => !t.sessionOnly);
-
-  for (const t of existingSourceTracks) {
+  for (const t of state.tracks) {
     const fk = makeFileDupKey(t.fileName, t.fileSize);
     if (fk) existingFileKeys.add(fk);
   }
@@ -970,6 +955,9 @@ async function importFiles(fileList) {
 
   try {
     if (audioFiles.length) {
+      if (navigator.storage && typeof navigator.storage.persist === 'function') {
+        navigator.storage.persist().catch(() => {});
+      }
       progWrap.hidden = false;
       progBar.max = audioFiles.length;
       progBar.value = 0;
@@ -995,16 +983,13 @@ async function importFiles(fileList) {
 
         let buffer = null;
         try {
-          // In session-only mode, read only metadata header slice instead of pulling 50MB FLAC/WAV into RAM
-          if (!state.sessionOnlyImport) {
-            buffer = await readFileArrayBufferSafe(file);
-            if (!buffer || buffer.byteLength === 0) {
-              const emptyErr = new Error('Tệp rỗng hoặc chưa tải từ iCloud về máy');
-              emptyErr.name = 'NotReadableError';
-              throw emptyErr;
-            }
+          buffer = await readFileArrayBufferSafe(file);
+          if (!buffer || buffer.byteLength === 0) {
+            const emptyErr = new Error('Tệp rỗng hoặc chưa tải từ iCloud về máy');
+            emptyErr.name = 'NotReadableError';
+            throw emptyErr;
           }
-          const actualSize = file.size || (buffer ? buffer.byteLength : 0);
+          const actualSize = file.size || buffer.byteLength;
           const resolvedFileKey = makeFileDupKey(file.name, actualSize);
           if (resolvedFileKey && existingFileKeys.has(resolvedFileKey)) {
             duplicateCount++;
@@ -1014,7 +999,7 @@ async function importFiles(fileList) {
           }
 
           const meta = await extractTrackMetadata(file, buffer);
-          const contentHash = buffer ? computeAudioContentHash(buffer) : null;
+          const contentHash = computeAudioContentHash(buffer);
 
           const trackRecord = {
             id: makeId('trk'),
@@ -1034,25 +1019,10 @@ async function importFiles(fileList) {
             lyrics: meta.lyrics || '',
             hasCover: Boolean(meta.coverDataUrl),
             coverThumb: meta.coverThumb || null,
-            accentColor: meta.accentColor,
-            sessionOnly: Boolean(state.sessionOnlyImport)
+            accentColor: meta.accentColor
           };
 
-          if (state.sessionOnlyImport) {
-            state.sessionTracks.unshift(trackRecord);
-            state.sessionBlobs.set(trackRecord.id, file);
-            if (meta.coverDataUrl) putCoverCache(trackRecord.id, meta.coverDataUrl);
-          } else {
-            await addTrack(trackRecord, buffer, trackRecord.mimeType, meta.coverDataUrl);
-            // If a matching temporary session-only copy existed, remove it so the library never shows duplicates
-            const staleSessionIdx = state.sessionTracks.findIndex(
-              (st) => makeFileDupKey(st.fileName, st.fileSize) === resolvedFileKey
-            );
-            if (staleSessionIdx >= 0) {
-              const stale = state.sessionTracks.splice(staleSessionIdx, 1)[0];
-              if (stale) state.sessionBlobs.delete(stale.id);
-            }
-          }
+          await addTrack(trackRecord, buffer, trackRecord.mimeType, meta.coverDataUrl);
 
           if (resolvedFileKey) existingFileKeys.add(resolvedFileKey);
           newlyAdded.push(trackRecord);
@@ -1123,9 +1093,7 @@ async function importFiles(fileList) {
     // Build accurate, transparent summary toast
     const parts = [];
     if (importedCount > 0) {
-      parts.push(state.sessionOnlyImport
-        ? `Đã mở ${importedCount} bài từ Tệp`
-        : `Đã thêm ${importedCount} bài mới`);
+      parts.push(`Đã thêm ${importedCount} bài mới`);
     }
     if (duplicateCount > 0) {
       parts.push(importedCount > 0
@@ -1139,7 +1107,7 @@ async function importFiles(fileList) {
       parts.push(`gắn ${lrcAttachedCount} tệp lời`);
     }
     if (quotaExceeded) {
-      parts.push(`đầy bộ nhớ (${failedCount} bài chưa lưu — bật "Chỉ phát từ Tệp" trong Cài đặt)`);
+      parts.push(`đầy bộ nhớ (${failedCount} bài chưa lưu — hãy dọn bớt nhạc hoặc kiểm tra bộ nhớ máy)`);
     } else if (failedCount > 0) {
       parts.push(readErrorCount > 0
         ? `${failedCount} tệp lỗi đọc (hãy tải từ iCloud về máy trước)`
@@ -1268,10 +1236,7 @@ function warmSwAdjacentNow() {
     if (nextId && nextId !== curId) ids.push(nextId);
     if (prevId && prevId !== curId && prevId !== nextId) ids.push(prevId);
   }
-  const swIds = ids.filter((id) => {
-    const t = state.trackMap.get(id);
-    return t && !t.sessionOnly;
-  });
+  const swIds = ids.filter((id) => state.trackMap.has(id));
   if (swIds.length) warmSwAudioCache(swIds);
 }
 
@@ -1297,10 +1262,7 @@ async function preloadAdjacentTracks() {
   if (!adjIds.length) return;
 
   // 1. Warm Service Worker 3-track RAM cache (cur + next + prev) for <1ms HTTP 206 range responses
-  const swWarmIds = [curId, ...adjIds].filter((id) => {
-    const t = state.trackMap.get(id);
-    return t && !t.sessionOnly;
-  });
+  const swWarmIds = [curId, ...adjIds].filter((id) => state.trackMap.has(id));
   if (swWarmIds.length) warmSwAudioCache(swWarmIds);
 
   // 2. Keep only adjacent Blob URLs in RAM (evict stale entries)
@@ -1312,7 +1274,6 @@ async function preloadAdjacentTracks() {
     if (!trackObj) continue;
     const coverUrl = await getFullCoverUrl(trackObj);
 
-    if (trackObj.sessionOnly) continue; // already in state.sessionBlobs RAM
     if (state.preloadedTracks.has(id)) continue;
     // Skip duplicating giant lossless files (>25MB) when SW 206 streaming is active
     if (swActive && (trackObj.fileSize || 0) > 25 * 1024 * 1024) continue;
@@ -1347,25 +1308,17 @@ function scheduleTrackPersist(track, startAt, shouldCountPlay) {
     if (!shouldCountPlay) return;
     const curObj = state.trackMap.get(trackId);
     if (!curObj) return;
-    if (curObj.sessionOnly) {
-      curObj.playCount = (curObj.playCount || 0) + 1;
-      curObj.lastPlayedAt = Date.now();
+    const updated = await updateTrackMeta(trackId, {
+      playCount: (curObj.playCount || 0) + 1,
+      lastPlayedAt: Date.now()
+    }).catch(() => null);
+    if (updated) {
+      state.trackMap.set(trackId, updated);
+      const idx = state.tracks.findIndex((t) => t.id === trackId);
+      if (idx >= 0) state.tracks[idx] = updated;
       state.dirtyViews.playlists = true;
       if (state.sortBy === 'plays-desc') state.dirtyViews.library = true;
       if (!document.hidden && state.activeTab === 'playlists') renderSmartPlaylistCounts();
-    } else {
-      const updated = await updateTrackMeta(trackId, {
-        playCount: (curObj.playCount || 0) + 1,
-        lastPlayedAt: Date.now()
-      }).catch(() => null);
-      if (updated) {
-        state.trackMap.set(trackId, updated);
-        const idx = state.tracks.findIndex((t) => t.id === trackId);
-        if (idx >= 0) state.tracks[idx] = updated;
-        state.dirtyViews.playlists = true;
-        if (state.sortBy === 'plays-desc') state.dirtyViews.library = true;
-        if (!document.hidden && state.activeTab === 'playlists') renderSmartPlaylistCounts();
-      }
     }
   }, 1200);
 }
@@ -1398,9 +1351,8 @@ async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
   if (!track) return;
 
   // Determine if we can start synchronously (ZERO await before audio.play() — essential for iOS Lock Screen!)
-  const sessionBlob = state.sessionBlobs.get(track.id) || null;
   const preloaded = state.preloadedTracks.get(track.id) || null;
-  const useSw = !sessionBlob && canUseSwAudio();
+  const useSw = canUseSwAudio();
   if (preloaded && !useSw) {
     state.preloadedTracks.delete(track.id);
   }
@@ -1408,13 +1360,7 @@ async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
   const cachedCover = preloaded?.coverUrl || state.coverCache.get(track.id) || null;
   let playPromise = null;
 
-  if (sessionBlob) {
-    playPromise = engine.loadTrack(track, sessionBlob, {
-      autoPlay,
-      startAt,
-      artworkUrl: cachedCover
-    });
-  } else if (useSw) {
+  if (useSw) {
     playPromise = engine.loadTrackUrl(track, getSwAudioUrl(track.id), {
       autoPlay,
       startAt,
@@ -2414,17 +2360,11 @@ async function toggleFavorite(trackId) {
   const track = state.trackMap.get(trackId);
   if (!track) return;
 
-  let updated;
-  if (track.sessionOnly) {
-    track.isFavorite = !track.isFavorite;
-    updated = track;
-  } else {
-    updated = await updateTrackMeta(trackId, { isFavorite: !track.isFavorite });
-    if (!updated) return;
-    state.trackMap.set(trackId, updated);
-    const idx = state.tracks.findIndex((t) => t.id === trackId);
-    if (idx >= 0) state.tracks[idx] = updated;
-  }
+  const updated = await updateTrackMeta(trackId, { isFavorite: !track.isFavorite });
+  if (!updated) return;
+  state.trackMap.set(trackId, updated);
+  const idx = state.tracks.findIndex((t) => t.id === trackId);
+  if (idx >= 0) state.tracks[idx] = updated;
 
   const cur = getCurrentTrack();
   if (cur && cur.id === trackId) {
@@ -2535,7 +2475,6 @@ function syncSavePathUI() {
   $('#btn-pick-folder').textContent = state.saveFolderHandle?.name ? 'Đổi thư mục' : 'Chọn đường dẫn';
   $('#save-folder-label').value = state.saveFolderLabel || '';
   $('#save-filename-pattern').value = state.saveFilenamePattern || 'artist-title';
-  $('#session-only-toggle').checked = Boolean(state.sessionOnlyImport);
   $('#dl-api-url').value = state.dlApiUrl || '';
   $('#dl-api-token').value = state.dlApiToken || '';
 
@@ -2668,7 +2607,7 @@ async function saveBlobToDevice(blob, filename, { allowShare = true } = {}) {
 async function exportTrackToFile(trackId) {
   const track = state.trackMap.get(trackId);
   if (!track) return;
-  const blob = state.sessionBlobs.get(trackId) || await getTrackAudioBlob(trackId);
+  const blob = await getTrackAudioBlob(trackId);
   if (!blob) {
     showToast('Không tìm thấy dữ liệu âm thanh để lưu');
     return;
@@ -3842,9 +3781,7 @@ function bindEvents() {
       if (!track) return;
       const ok = await askConfirm({
         title: `Xóa "${track.title}"?`,
-        message: track.sessionOnly
-          ? 'Bài hát sẽ bị gỡ khỏi danh sách phiên hiện tại (tệp gốc trên máy không bị xóa).'
-          : 'Bài hát sẽ bị xóa khỏi bộ nhớ offline của ứng dụng trên thiết bị này.',
+        message: 'Bài hát sẽ bị xóa khỏi bộ nhớ offline của ứng dụng trên thiết bị này.',
         okLabel: 'Xóa bài hát'
       });
       if (ok) {
@@ -4005,14 +3942,6 @@ function bindEvents() {
     showToast('Đã cập nhật định dạng tên tệp');
   });
 
-  $('#session-only-toggle').addEventListener('change', (e) => {
-    state.sessionOnlyImport = e.target.checked;
-    setSetting('sessionOnlyImport', state.sessionOnlyImport).catch(() => {});
-    showToast(state.sessionOnlyImport
-      ? 'Đã bật: Chọn tệp sẽ phát trực tiếp (không lưu DB)'
-      : 'Đã tắt: Tệp mới sẽ được lưu offline vào app');
-  });
-
   $('#btn-save-dl-config').addEventListener('click', async () => {
     state.dlApiUrl = $('#dl-api-url').value.trim();
     state.dlApiToken = $('#dl-api-token').value.trim();
@@ -4113,22 +4042,24 @@ function bindEvents() {
     engine.unlock();
     const { blob, filename, title, artist, mimeType } = state.pendingDownloadedFile;
     const tempFile = new File([blob], filename, { type: mimeType });
-    const prevMode = state.sessionOnlyImport;
-    state.sessionOnlyImport = true;
-    try {
-      const res = await importFiles([tempFile]);
-      const targetKey = makeFileDupKey(filename, tempFile.size);
-      const latest = res?.newlyAdded?.[0]
-        || state.tracks.find((t) => makeFileDupKey(t.fileName, t.fileSize) === targetKey)
-        || state.sessionTracks[0];
-      if (latest) {
-        if (title && latest.sessionOnly) latest.title = title;
-        if (artist && latest.sessionOnly) latest.artist = artist;
-        const ids = state.tracks.map((t) => t.id);
-        await startQueue(ids, Math.max(0, ids.indexOf(latest.id)), 'Phát tạm từ tệp tải', { autoPlay: true });
+    const res = await importFiles([tempFile]);
+    const targetKey = makeFileDupKey(filename, tempFile.size);
+    const latest = res?.newlyAdded?.[0]
+      || state.tracks.find((t) => makeFileDupKey(t.fileName, t.fileSize) === targetKey);
+    if (latest) {
+      if ((title && latest.title !== title) || (artist && latest.artist !== artist)) {
+        const patch = {};
+        if (title) patch.title = title;
+        if (artist) patch.artist = artist;
+        const updated = await updateTrackMeta(latest.id, patch).catch(() => null);
+        if (updated) {
+          state.trackMap.set(updated.id, updated);
+          const idx = state.tracks.findIndex((t) => t.id === updated.id);
+          if (idx >= 0) state.tracks[idx] = updated;
+        }
       }
-    } finally {
-      state.sessionOnlyImport = prevMode;
+      const ids = state.tracks.map((t) => t.id);
+      await startQueue(ids, Math.max(0, ids.indexOf(latest.id)), 'Tải từ liên kết', { autoPlay: true });
     }
   });
 
@@ -4225,8 +4156,6 @@ function bindEvents() {
     if (ok) {
       engine.pause();
       await clearAllTracks();
-      state.sessionTracks = [];
-      state.sessionBlobs.clear();
       state.coverCache.clear();
       evictSwAudioCache(null);
       clearPreloadedTracks();
@@ -4272,9 +4201,7 @@ function bindEvents() {
     if (cur && (!cur.duration || cur.duration <= 0) && Number.isFinite(dur) && dur > 0) {
       cur.duration = dur;
       state.dirtyViews.library = true;
-      if (!cur.sessionOnly) {
-        updateTrackMeta(cur.id, { duration: dur }).catch(() => {});
-      }
+      updateTrackMeta(cur.id, { duration: dur }).catch(() => {});
     }
   });
   engine.addEventListener('ended', () => nextTrack(true));
@@ -4393,7 +4320,6 @@ async function init() {
   const savedFolderHandle = readPref('saveFolderHandle', null);
   const savedFolderLabel = readPref('saveFolderLabel', 'AuraMusic');
   const savedFilenamePattern = readPref('saveFilenamePattern', 'artist-title');
-  const savedSessionOnly = readPref('sessionOnlyImport', false);
   const savedDlApiUrl = readPref('dlApiUrl', '');
   const savedDlApiToken = readPref('dlApiToken', '');
   const savedDlFormat = readPref('dlFormat', 'mp3');
@@ -4406,7 +4332,6 @@ async function init() {
   state.saveFolderHandle = savedFolderHandle || null;
   state.saveFolderLabel = savedFolderLabel || 'AuraMusic';
   state.saveFilenamePattern = savedFilenamePattern || 'artist-title';
-  state.sessionOnlyImport = Boolean(savedSessionOnly);
   state.dlApiUrl = savedDlApiUrl || '';
   state.dlApiToken = savedDlApiToken || '';
   state.dlFormat = DL_FORMAT_META[savedDlFormat] ? savedDlFormat : 'mp3';
@@ -4455,6 +4380,11 @@ async function init() {
     state.queue = [...q];
     state.queueIndex = idx;
     await playAtQueueIndex(idx, { autoPlay: false, startAt: Number(lastPosition) || 0 });
+  }
+
+  // Request persistent storage so iOS Safari / Chrome won't auto-evict offline music under pressure
+  if (navigator.storage && typeof navigator.storage.persist === 'function') {
+    navigator.storage.persist().catch(() => {});
   }
 
   // Migrate covers from older databases in the background (non-blocking)
