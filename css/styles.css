@@ -2922,3 +2922,224 @@ body.kb-open .mini-player {
   flex-shrink: 0;
   white-space: nowrap;
 }
+
+/* Duplicate Tracks Warning Banner & Cleanup Sheet */
+.dup-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+}
+
+.dup-banner-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dup-banner-icon {
+  color: #f59e0b;
+  flex-shrink: 0;
+}
+
+.dup-banner-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.dup-banner-title {
+  margin: 0;
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.dup-banner-sub {
+  margin: 2px 0 0;
+  font-size: 0.77rem;
+  color: var(--text-muted);
+}
+
+.btn--warn {
+  background: #f59e0b;
+  color: #111318;
+  font-weight: 700;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.btn--warn:hover {
+  background: #fbbf24;
+}
+
+.dup-sheet-summary {
+  padding: 10px 13px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 0.84rem;
+  color: var(--text-muted);
+  margin-bottom: 12px;
+}
+
+.dup-groups-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dup-group-card {
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  contain: layout style;
+}
+
+.dup-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+}
+
+.dup-group-title {
+  margin: 0;
+  font-size: 0.88rem;
+  font-weight: 700;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dup-reason-pill {
+  flex-shrink: 0;
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: var(--radius-pill);
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.36);
+}
+
+:root[data-theme="light"] .dup-reason-pill {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.dup-item-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 0;
+}
+
+.dup-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.dup-item:last-child {
+  border-bottom: none;
+}
+
+.dup-item-cover {
+  width: 40px;
+  height: 40px;
+  border-radius: 9px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.dup-item-cover img,
+.dup-item-cover .cover-fallback {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dup-item-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dup-item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dup-item-file {
+  font-size: 0.84rem;
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dup-tag {
+  flex-shrink: 0;
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.dup-tag--orig {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+}
+
+.dup-tag--copy {
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+}
+
+:root[data-theme="light"] .dup-tag--orig {
+  color: #047857;
+}
+
+:root[data-theme="light"] .dup-tag--copy {
+  color: #b91c1c;
+}
+
+.dup-item-meta {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dup-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.dup-del-btn {
+  color: var(--danger);
+}

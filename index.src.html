@@ -160,6 +160,22 @@
           </div>
         </div>
 
+        <!-- Duplicate Tracks Warning Banner -->
+        <div id="dup-warning-banner" class="dup-banner" hidden role="status" aria-live="polite">
+          <div class="dup-banner-info">
+            <svg aria-hidden="true" class="dup-banner-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+              <line x1="12" y1="9" x2="12" y2="13"/>
+              <line x1="12" y1="17" x2="12.01" y2="17"/>
+            </svg>
+            <div class="dup-banner-text">
+              <p id="dup-banner-title" class="dup-banner-title">Phát hiện bài hát trùng lặp</p>
+              <p id="dup-banner-sub" class="dup-banner-sub">Chạm để xem danh sách và dọn bản trùng</p>
+            </div>
+          </div>
+          <button type="button" id="btn-open-duplicates" class="btn btn--sm btn--warn">Xem</button>
+        </div>
+
         <!-- Empty State -->
         <div id="library-empty" class="empty-state" hidden>
           <div class="empty-art">
@@ -497,6 +513,13 @@
             </div>
             <div class="setting-row">
               <div>
+                <p class="setting-title">Cảnh báo bài hát trùng</p>
+                <p id="settings-dup-summary" class="setting-desc">Không có bài hát trùng lặp</p>
+              </div>
+              <button type="button" id="btn-settings-duplicates" class="btn btn--surface btn--sm">Xem danh sách</button>
+            </div>
+            <div class="setting-row">
+              <div>
                 <p class="setting-title">Xóa toàn bộ thư viện nhạc</p>
                 <p class="setting-desc">Giải phóng bộ nhớ trình duyệt trên thiết bị</p>
               </div>
@@ -510,7 +533,7 @@
           <div class="settings-card">
             <div class="setting-row">
               <div>
-                <p class="setting-title">Aura Music <span id="app-version-badge" class="accent-pill">v1.9.11</span></p>
+                <p class="setting-title">Aura Music <span id="app-version-badge" class="accent-pill">v1.9.12</span></p>
                 <p id="sw-version-text" class="setting-desc">Service Worker: đang kiểm tra...</p>
               </div>
               <button type="button" id="btn-check-update" class="btn btn--surface btn--sm">Cập nhật</button>
@@ -1026,6 +1049,23 @@
       </div>
 
       <p class="sheet-note">Mẹo: Để nghe offline 100% sau khi đóng mạng trên iPhone, hãy host trang web này qua HTTPS miễn phí (GitHub Pages, Netlify hoặc Cloudflare Pages).</p>
+    </div>
+  </dialog>
+
+  <!-- DUPLICATE TRACKS WARNING & CLEANUP SHEET -->
+  <dialog id="duplicates-dialog" class="sheet-dialog sheet-dialog--tall" closedby="any" aria-labelledby="duplicates-dialog-title">
+    <div class="sheet-header">
+      <h1 id="duplicates-dialog-title">Bài hát trùng lặp</h1>
+      <button type="button" class="icon-btn sheet-close" data-close-dialog aria-label="Đóng danh sách trùng lặp">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body">
+      <div id="dup-sheet-summary" class="dup-sheet-summary">Không có bài hát trùng lặp trong thư viện.</div>
+      <div id="dup-groups-list" class="dup-groups-list"></div>
+      <div id="dup-sheet-footer" class="sheet-footer" hidden>
+        <button type="button" id="btn-clean-all-dups" class="btn btn--danger btn--full">Xóa tất cả bản trùng (giữ bản gốc)</button>
+      </div>
     </div>
   </dialog>
 

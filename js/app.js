@@ -28,7 +28,7 @@ import {
 } from './metadata.js';
 import { AudioEngine, EQ_BANDS, EQ_PRESETS } from './audio-engine.js';
 
-const APP_VERSION = '1.9.11';
+const APP_VERSION = '1.9.12';
 
 // Reuse a single locale collator for fast O(N log N) sorting
 const viCollator = new Intl.Collator('vi', { sensitivity: 'base', numeric: true });
@@ -122,6 +122,7 @@ const state = {
   dlHistory: [],
   dlBusy: false,
   isImporting: false,
+  duplicateGroups: [], // [{ id, reason, reasonLabel, tracks: [...] }]
   pendingDownloadedFile: null // { blob, filename, title, artist, mimeType }
 };
 
@@ -483,9 +484,15 @@ function applyLibraryData(dbTracks, playlists) {
     state.queueIndex = prevCurrentId ? state.queue.indexOf(prevCurrentId) : -1;
   }
 
+  state.duplicateGroups = computeDuplicateGroups(state.tracks);
+  syncDuplicateWarningUI();
+
   renderAllViews();
   if (state.activeTab === 'settings') {
     updateStorageDisplay();
+  }
+  if ($('#duplicates-dialog')?.open) {
+    renderDuplicatesSheet();
   }
 }
 
@@ -535,6 +542,27 @@ function normalizeBaseName(name) {
   return normalizeTextKey(String(name || '').replace(/\.[^/.]+$/, ''));
 }
 
+// Strip OS/iPhone copy suffixes (" 2".." 99", " (1)", " copy", " bản sao") for duplicate-warning detection.
+// Note: iOS/macOS Files never appends " 1" on duplicate (starts at " 2"), so trailing " 1" is preserved.
+function stripCopySuffix(fileName) {
+  let base = normalizeBaseName(fileName);
+  let prev;
+  do {
+    prev = base;
+    base = base
+      .replace(/\s*\(\d{1,3}\)\s*$/, '')
+      .replace(/[\s._-]+(?:copy|bản\s*sao)(?:\s*\d{1,3})?\s*$/, '')
+      .replace(/\s+(?:[2-9]|[1-9]\d)\s*$/, '')
+      .trim();
+  } while (base && base !== prev);
+  return base || normalizeBaseName(fileName);
+}
+
+function hasCopySuffix(fileName) {
+  const raw = normalizeBaseName(fileName);
+  return raw !== stripCopySuffix(fileName);
+}
+
 function makeFileDupKey(fileName, fileSize) {
   const normName = normalizeTextKey(fileName);
   const size = Number(fileSize) || 0;
@@ -542,12 +570,294 @@ function makeFileDupKey(fileName, fileSize) {
   return size > 0 ? `${normName}::${size}` : normName;
 }
 
-function makeContentDupKey(title, artist, fileSize) {
-  const normTitle = normalizeTextKey(title);
-  const normArtist = normalizeTextKey(artist);
-  const size = Number(fileSize) || 0;
-  if (!normTitle || size <= 0) return null;
-  return `${normTitle}::${normArtist}::${size}`;
+// O(N) bucket + Union-Find duplicate detector across library tracks
+// Detects:
+// 1. Exact copies (e.g. A.mp3 + "A 2.mp3" with identical byte size & matching tags/duration/copy-base)
+// 2. Same song in different copies/formats (matching title+real artist, or same title/copy-base + close duration)
+function computeDuplicateGroups(tracks) {
+  const n = tracks.length;
+  if (n < 2) return [];
+
+  const parent = Array.from({ length: n }, (_, i) => i);
+  const exactFlags = new Uint8Array(n);
+
+  const find = (x) => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  const union = (a, b, isExact) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) {
+      parent[rb] = ra;
+      if (exactFlags[rb]) exactFlags[ra] = 1;
+    }
+    if (isExact) exactFlags[ra] = 1;
+  };
+
+  const normTitles = new Array(n);
+  const normArtists = new Array(n);
+  const rawBases = new Array(n);
+  const strippedBases = new Array(n);
+  const bySize = new Map();
+  const byTitle = new Map();
+  const byBase = new Map();
+
+  const pushBucket = (map, key, idx) => {
+    if (!key) return;
+    let arr = map.get(key);
+    if (!arr) {
+      arr = [];
+      map.set(key, arr);
+    }
+    arr.push(idx);
+  };
+
+  for (let i = 0; i < n; i++) {
+    const t = tracks[i];
+    normTitles[i] = normalizeTextKey(t.title);
+    normArtists[i] = normalizeTextKey(t.artist);
+    rawBases[i] = normalizeBaseName(t.fileName || t.title || '');
+    strippedBases[i] = stripCopySuffix(t.fileName || t.title || '');
+    if ((t.fileSize || 0) > 0) pushBucket(bySize, t.fileSize, i);
+    pushBucket(byTitle, normTitles[i], i);
+    pushBucket(byBase, strippedBases[i], i);
+  }
+
+  const isRealArtist = (a) => Boolean(a) && a !== 'nghệ sĩ chưa rõ' && a !== 'unknown artist';
+  const closeDur = (i, j, maxTol) => {
+    const da = tracks[i].duration || 0;
+    const db = tracks[j].duration || 0;
+    if (da <= 0 || db <= 0) return false;
+    const adaptiveTol = Math.min(maxTol, Math.max(0.25, Math.min(da, db) * 0.03));
+    return Math.abs(da - db) <= adaptiveTol;
+  };
+
+  // Bucket 1: Identical byte size (catches "A.mp3" + "A 2.mp3" copies immediately)
+  for (const idxs of bySize.values()) {
+    if (idxs.length < 2) continue;
+    for (let a = 0; a < idxs.length; a++) {
+      for (let b = a + 1; b < idxs.length; b++) {
+        const i = idxs[a];
+        const j = idxs[b];
+        const sameMeta = normTitles[i] && normTitles[i] === normTitles[j] && normArtists[i] === normArtists[j];
+        const sameBase = strippedBases[i] && strippedBases[i] === strippedBases[j];
+        if (sameMeta || sameBase || closeDur(i, j, 1.5)) {
+          union(i, j, true);
+        }
+      }
+    }
+  }
+
+  // Bucket 2: Same track title (catches same song in different formats/bitrates)
+  for (const idxs of byTitle.values()) {
+    if (idxs.length < 2) continue;
+    for (let a = 0; a < idxs.length; a++) {
+      for (let b = a + 1; b < idxs.length; b++) {
+        const i = idxs[a];
+        const j = idxs[b];
+        const sameRealArtist = isRealArtist(normArtists[i]) && normArtists[i] === normArtists[j];
+        if (sameRealArtist || closeDur(i, j, 2)) {
+          const sameSize = (tracks[i].fileSize || 0) > 0 && tracks[i].fileSize === tracks[j].fileSize;
+          union(i, j, sameSize);
+        }
+      }
+    }
+  }
+
+  // Bucket 3: Copy-stripped filename base (catches "A.mp3" + "A 2.m4a" with matching duration,
+  // while avoiding false positives on numbered tracks like "Track 2.mp3" vs "Track 3.mp3")
+  for (const idxs of byBase.values()) {
+    if (idxs.length < 2) continue;
+    for (let a = 0; a < idxs.length; a++) {
+      for (let b = a + 1; b < idxs.length; b++) {
+        const i = idxs[a];
+        const j = idxs[b];
+        const sameSize = (tracks[i].fileSize || 0) > 0 && tracks[i].fileSize === tracks[j].fileSize;
+        if (sameSize) {
+          union(i, j, true);
+        } else {
+          const iOrig = rawBases[i] === strippedBases[i];
+          const jOrig = rawBases[j] === strippedBases[j];
+          if ((iOrig !== jOrig) && closeDur(i, j, 1.5)) {
+            union(i, j, false);
+          }
+        }
+      }
+    }
+  }
+
+  const comps = new Map();
+  for (let i = 0; i < n; i++) {
+    const r = find(i);
+    let list = comps.get(r);
+    if (!list) {
+      list = [];
+      comps.set(r, list);
+    }
+    list.push(i);
+  }
+
+  const groups = [];
+  for (const [root, idxs] of comps.entries()) {
+    if (idxs.length < 2) continue;
+    const isExact = Boolean(exactFlags[root]);
+    const members = idxs.map((i) => tracks[i]).sort((a, b) => {
+      // Keep preferred "original" first: favorited -> non-session -> no copy suffix -> earliest dateAdded
+      if (Boolean(a.isFavorite) !== Boolean(b.isFavorite)) return a.isFavorite ? -1 : 1;
+      if (Boolean(a.sessionOnly) !== Boolean(b.sessionOnly)) return a.sessionOnly ? 1 : -1;
+      const aCopy = hasCopySuffix(a.fileName || '');
+      const bCopy = hasCopySuffix(b.fileName || '');
+      if (aCopy !== bCopy) return aCopy ? 1 : -1;
+      return (a.dateAdded || 0) - (b.dateAdded || 0);
+    });
+    const extraBytes = members.slice(1).reduce((s, t) => s + (t.fileSize || 0), 0);
+    groups.push({
+      id: members[0].id,
+      reason: isExact ? 'exact-copy' : 'same-meta',
+      reasonLabel: isExact ? 'Bản sao y hệt' : 'Cùng tên bài hát',
+      tracks: members,
+      extraCount: members.length - 1,
+      extraBytes
+    });
+  }
+
+  groups.sort((a, b) => {
+    if (a.reason !== b.reason) return a.reason === 'exact-copy' ? -1 : 1;
+    return b.extraBytes - a.extraBytes;
+  });
+  return groups;
+}
+
+function getDuplicateStats() {
+  let extraCount = 0;
+  let extraBytes = 0;
+  for (const g of state.duplicateGroups) {
+    extraCount += g.extraCount;
+    extraBytes += g.extraBytes;
+  }
+  return {
+    groupCount: state.duplicateGroups.length,
+    extraCount,
+    extraBytes
+  };
+}
+
+function syncDuplicateWarningUI() {
+  const { groupCount, extraCount, extraBytes } = getDuplicateStats();
+  const banner = $('#dup-warning-banner');
+  if (banner) {
+    banner.hidden = groupCount === 0;
+    if (groupCount > 0) {
+      $('#dup-banner-title').textContent = `Cảnh báo: ${groupCount} nhóm nhạc trùng (${extraCount} bản sao)`;
+      $('#dup-banner-sub').textContent = extraBytes > 0
+        ? `Dư khoảng ${formatBytes(extraBytes)} • Chạm để xem danh sách bài trùng`
+        : 'Chạm để xem danh sách bài trùng và chọn xóa';
+    }
+  }
+  const settingsDesc = $('#settings-dup-summary');
+  if (settingsDesc) {
+    settingsDesc.textContent = groupCount > 0
+      ? `Phát hiện ${groupCount} nhóm trùng (${extraCount} bản sao • ${formatBytes(extraBytes)})`
+      : 'Không có bài hát trùng lặp';
+  }
+}
+
+function renderDuplicatesSheet() {
+  const listEl = $('#dup-groups-list');
+  const sumEl = $('#dup-sheet-summary');
+  const footerEl = $('#dup-sheet-footer');
+  const { groupCount, extraCount, extraBytes } = getDuplicateStats();
+
+  if (groupCount === 0) {
+    sumEl.textContent = 'Thư viện sạch sẽ — không phát hiện bài hát trùng lặp nào.';
+    listEl.innerHTML = '';
+    footerEl.hidden = true;
+    return;
+  }
+
+  sumEl.textContent = `Phát hiện ${groupCount} nhóm trùng (${extraCount} bản sao dư • có thể giải phóng ${formatBytes(extraBytes)}). Bạn có thể phát thử hoặc xóa từng bản bên dưới.`;
+  footerEl.hidden = false;
+
+  listEl.innerHTML = state.duplicateGroups.map((g) => {
+    const rows = g.tracks.map((t, idx) => {
+      const isOrig = idx === 0;
+      const metaLine = `${escapeHtml(t.artist)} • ${formatBytes(t.fileSize || 0)} • ${formatTime(t.duration)}`;
+      return `
+        <li class="dup-item">
+          <div class="dup-item-cover">${renderCoverHTML(t)}</div>
+          <div class="dup-item-info">
+            <div class="dup-item-top">
+              <span class="dup-item-file" title="${escapeHtml(t.fileName || t.title)}">${escapeHtml(t.fileName || t.title)}</span>
+              <span class="dup-tag ${isOrig ? 'dup-tag--orig' : 'dup-tag--copy'}">${isOrig ? 'Bản gốc' : 'Bản trùng'}</span>
+            </div>
+            <span class="dup-item-meta">${metaLine}</span>
+          </div>
+          <div class="dup-item-actions">
+            <button type="button" class="icon-btn icon-btn--xs" data-dup-play="${t.id}" aria-label="Phát thử ${escapeHtml(t.fileName || t.title)}">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="currentColor">${ICON_PLAY}</svg>
+            </button>
+            <button type="button" class="icon-btn icon-btn--xs dup-del-btn" data-dup-delete="${t.id}" aria-label="Xóa ${escapeHtml(t.fileName || t.title)}">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="3 6 5 6 21 6"/>
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+                <path d="M10 11v6M14 11v6"/>
+              </svg>
+            </button>
+          </div>
+        </li>
+      `;
+    }).join('');
+
+    return `
+      <div class="dup-group-card">
+        <div class="dup-group-head">
+          <p class="dup-group-title">${escapeHtml(g.tracks[0].title)} (${g.tracks.length} tệp)</p>
+          <span class="dup-reason-pill">${escapeHtml(g.reasonLabel)}</span>
+        </div>
+        <ul class="dup-item-list" role="list">${rows}</ul>
+      </div>
+    `;
+  }).join('');
+}
+
+async function removeTracksByIds(trackIds) {
+  const uniqueIds = Array.from(new Set(trackIds || [])).filter((id) => state.trackMap.has(id));
+  if (!uniqueIds.length) return 0;
+
+  const curId = getCurrentTrack()?.id || null;
+  let removedCurrent = false;
+
+  for (const tid of uniqueIds) {
+    const track = state.trackMap.get(tid);
+    if (!track) continue;
+    if (tid === curId) removedCurrent = true;
+    if (track.sessionOnly) {
+      state.sessionTracks = state.sessionTracks.filter((t) => t.id !== tid);
+      state.sessionBlobs.delete(tid);
+    } else {
+      await deleteTrack(tid);
+    }
+    state.coverCache.delete(tid);
+    evictSwAudioCache(tid);
+  }
+
+  clearPreloadedTracks();
+  await loadLibraryData();
+
+  if (removedCurrent) {
+    engine.pause();
+    if (state.queue.length) {
+      await playAtQueueIndex(Math.min(Math.max(0, state.queueIndex), state.queue.length - 1), { autoPlay: false });
+    } else {
+      updateNowPlayingMeta(null);
+      if ($('#now-playing-dialog').open) $('#now-playing-dialog').close();
+    }
+  }
+  return uniqueIds.length;
 }
 
 function readViaFileReader(file) {
@@ -597,9 +907,10 @@ async function importFiles(fileList) {
   const progCount = $('#import-progress-count');
   const progBar = $('#import-progress-bar');
 
-  // Build 2-tier duplicate lookup sets from existing library (and track current batch to block intra-batch dupes)
+  // Build exact-file lookup set (same NFC filename + same byte size) so re-selecting
+  // an existing folder skips identical files in 0ms, while renamed copies (e.g. "A 2.mp3")
+  // are still imported and flagged via the Duplicate Warning banner & list!
   const existingFileKeys = new Set();
-  const existingContentKeys = new Set();
   const existingSourceTracks = state.sessionOnlyImport
     ? state.tracks
     : state.tracks.filter((t) => !t.sessionOnly);
@@ -607,8 +918,6 @@ async function importFiles(fileList) {
   for (const t of existingSourceTracks) {
     const fk = makeFileDupKey(t.fileName, t.fileSize);
     if (fk) existingFileKeys.add(fk);
-    const ck = makeContentDupKey(t.title, t.artist, t.fileSize);
-    if (ck) existingContentKeys.add(ck);
   }
 
   let importedCount = 0;
@@ -668,15 +977,6 @@ async function importFiles(fileList) {
 
           const meta = await extractTrackMetadata(file, buffer);
 
-          // Tier 2 dedup: catches renamed copies of the exact same song (same title + artist + byte size)
-          const contentKey = makeContentDupKey(meta.title, meta.artist, actualSize);
-          if (contentKey && existingContentKeys.has(contentKey)) {
-            duplicateCount++;
-            buffer = null;
-            progBar.value = i + 1;
-            continue;
-          }
-
           const trackRecord = {
             id: makeId('trk'),
             title: meta.title,
@@ -715,7 +1015,6 @@ async function importFiles(fileList) {
           }
 
           if (resolvedFileKey) existingFileKeys.add(resolvedFileKey);
-          if (contentKey) existingContentKeys.add(contentKey);
           newlyAdded.push(trackRecord);
           importedCount++;
         } catch (err) {
@@ -769,6 +1068,18 @@ async function importFiles(fileList) {
       if (cur) renderLyricsView(cur);
     }
 
+    // Check if any newly imported tracks triggered duplicate-warning groups (e.g. copied file "A 2")
+    const newlyAddedIds = new Set(newlyAdded.map((t) => t.id));
+    let warnedDupCount = 0;
+    if (newlyAddedIds.size > 0 && state.duplicateGroups.length > 0) {
+      for (const g of state.duplicateGroups) {
+        const addedInGroup = g.tracks.filter((t) => newlyAddedIds.has(t.id)).length;
+        if (addedInGroup > 0) {
+          warnedDupCount += Math.min(addedInGroup, g.extraCount);
+        }
+      }
+    }
+
     // Build accurate, transparent summary toast
     const parts = [];
     if (importedCount > 0) {
@@ -778,8 +1089,11 @@ async function importFiles(fileList) {
     }
     if (duplicateCount > 0) {
       parts.push(importedCount > 0
-        ? `bỏ qua ${duplicateCount} bài trùng`
-        : `Tất cả ${duplicateCount} bài đã có sẵn (không trùng)`);
+        ? `bỏ qua ${duplicateCount} tệp đã có`
+        : `Tất cả ${duplicateCount} tệp đã có sẵn`);
+    }
+    if (warnedDupCount > 0) {
+      parts.push(`cảnh báo ${warnedDupCount} bản trùng (bấm Xem để kiểm tra)`);
     }
     if (lrcAttachedCount > 0) {
       parts.push(`gắn ${lrcAttachedCount} tệp lời`);
@@ -795,7 +1109,7 @@ async function importFiles(fileList) {
       parts.push(`${unsupportedCount} tệp không hỗ trợ`);
     }
     if (parts.length) {
-      const hasDetail = duplicateCount > 0 || failedCount > 0 || unsupportedCount > 0;
+      const hasDetail = duplicateCount > 0 || warnedDupCount > 0 || failedCount > 0 || unsupportedCount > 0;
       showToast(parts.join(' • '), hasDetail ? 4800 : 2600);
     }
 
@@ -3320,26 +3634,7 @@ function bindEvents() {
         okLabel: 'Xóa bài hát'
       });
       if (ok) {
-        const wasCurrent = getCurrentTrack()?.id === tid;
-        if (track.sessionOnly) {
-          state.sessionTracks = state.sessionTracks.filter((t) => t.id !== tid);
-          state.sessionBlobs.delete(tid);
-        } else {
-          await deleteTrack(tid);
-        }
-        state.coverCache.delete(tid);
-        evictSwAudioCache(tid);
-        clearPreloadedTracks();
-        await loadLibraryData();
-        if (wasCurrent) {
-          engine.pause();
-          if (state.queue.length) {
-            await playAtQueueIndex(Math.min(state.queueIndex, state.queue.length - 1), { autoPlay: false });
-          } else {
-            updateNowPlayingMeta(null);
-            if ($('#now-playing-dialog').open) $('#now-playing-dialog').close();
-          }
-        }
+        await removeTracksByIds([tid]);
         showToast('Đã xóa bài hát');
       }
     }
@@ -3647,6 +3942,60 @@ function bindEvents() {
       }
     } catch {}
     window.location.reload();
+  });
+
+  const openDuplicatesSheet = () => {
+    renderDuplicatesSheet();
+    $('#duplicates-dialog').showModal();
+  };
+  $('#btn-open-duplicates').addEventListener('click', openDuplicatesSheet);
+  $('#btn-settings-duplicates').addEventListener('click', openDuplicatesSheet);
+
+  $('#dup-groups-list').addEventListener('click', async (e) => {
+    const playBtn = e.target.closest('[data-dup-play]');
+    if (playBtn) {
+      const tid = playBtn.dataset.dupPlay;
+      const ids = state.tracks.map((t) => t.id);
+      const idx = ids.indexOf(tid);
+      if (idx >= 0) {
+        await startQueue(ids, idx, 'Kiểm tra trùng lặp', { autoPlay: true });
+      }
+      return;
+    }
+    const delBtn = e.target.closest('[data-dup-delete]');
+    if (delBtn) {
+      const tid = delBtn.dataset.dupDelete;
+      const track = state.trackMap.get(tid);
+      if (!track) return;
+      const ok = await askConfirm({
+        title: `Xóa "${track.fileName || track.title}"?`,
+        message: 'Chỉ xóa bản sao này khỏi thư viện, các bản còn lại vẫn được giữ nguyên.',
+        okLabel: 'Xóa bản này'
+      });
+      if (ok) {
+        await removeTracksByIds([tid]);
+        showToast('Đã xóa bản trùng');
+      }
+    }
+  });
+
+  $('#btn-clean-all-dups').addEventListener('click', async () => {
+    const { extraCount, extraBytes } = getDuplicateStats();
+    if (!extraCount) return;
+    const ok = await askConfirm({
+      title: `Xóa ${extraCount} bản nhạc trùng?`,
+      message: `Giữ lại 1 bản gốc cho mỗi nhóm và xóa ${extraCount} bản trùng dư (${formatBytes(extraBytes)}).`,
+      okLabel: `Xóa ${extraCount} bản trùng`
+    });
+    if (!ok) return;
+    const toRemove = [];
+    for (const g of state.duplicateGroups) {
+      for (let i = 1; i < g.tracks.length; i++) {
+        toRemove.push(g.tracks[i].id);
+      }
+    }
+    const removed = await removeTracksByIds(toRemove);
+    showToast(`Đã dọn ${removed} bản nhạc trùng`);
   });
 
   $('#btn-clear-library').addEventListener('click', async () => {
