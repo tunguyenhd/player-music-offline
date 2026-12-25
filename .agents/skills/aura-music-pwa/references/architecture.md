@@ -1,6 +1,6 @@
 # Aura Music PWA — Architecture Reference
 
-Current baseline: **`v1.9.12`** (`aura-music-shell-v24`).
+Current baseline: **`v1.9.13`** (`aura-music-shell-v25`).
 
 ## 1. File Map (`D:\dev\aura-music-pwa`)
 

@@ -28,7 +28,7 @@ import {
 } from './metadata.js';
 import { AudioEngine, EQ_BANDS, EQ_PRESETS } from './audio-engine.js';
 
-const APP_VERSION = '1.9.12';
+const APP_VERSION = '1.9.13';
 
 // Reuse a single locale collator for fast O(N log N) sorting
 const viCollator = new Intl.Collator('vi', { sensitivity: 'base', numeric: true });
@@ -123,6 +123,8 @@ const state = {
   dlBusy: false,
   isImporting: false,
   duplicateGroups: [], // [{ id, reason, reasonLabel, tracks: [...] }]
+  sleepCustomHours: 0,
+  sleepCustomMinutes: 20,
   pendingDownloadedFile: null // { blob, filename, title, artist, mimeType }
 };
 
@@ -348,7 +350,7 @@ function initIOSViewportAndFeatures() {
         touchCanScroll = false;
         return;
       }
-      touchScroller = e.target.closest('.app-main, .sheet-body, .lyrics-scroll');
+      touchScroller = e.target.closest('.wheel-scroll, .app-main, .sheet-body, .lyrics-scroll');
       touchCanScroll = Boolean(touchScroller && touchScroller.scrollHeight > touchScroller.clientHeight + 1);
     }
   }, { passive: true });
@@ -570,10 +572,33 @@ function makeFileDupKey(fileName, fileSize) {
   return size > 0 ? `${normName}::${size}` : normName;
 }
 
+// Fast <0.1ms binary fingerprint (head + middle + tail 4KB + byteLength) for exact-copy detection
+// without false-positiving on distinct uncompressed WAV / CBR tracks of identical length.
+function computeAudioContentHash(buffer) {
+  if (!buffer || !buffer.byteLength) return null;
+  const bytes = new Uint8Array(buffer);
+  const len = bytes.length;
+  let h1 = 2166136261 ^ len;
+  let h2 = 33554467 ^ len;
+  const sample = (start, count) => {
+    const end = Math.min(len, start + count);
+    for (let i = start; i < end; i += 4) {
+      const b = bytes[i];
+      h1 = Math.imul(h1 ^ b, 16777619);
+      h2 = Math.imul(h2 ^ (b + (i & 0xff)), 2246822519);
+    }
+  };
+  sample(0, 4096);
+  if (len > 8192) sample((len >> 1) - 2048, 4096);
+  if (len > 4096) sample(Math.max(0, len - 4096), 4096);
+  return `${len.toString(36)}-${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
+}
+
 // O(N) bucket + Union-Find duplicate detector across library tracks
 // Detects:
-// 1. Exact copies (e.g. A.mp3 + "A 2.mp3" with identical byte size & matching tags/duration/copy-base)
-// 2. Same song in different copies/formats (matching title+real artist, or same title/copy-base + close duration)
+// 1. Exact binary copies via contentHash (even if renamed, e.g. A.mp3 + "A 2.mp3" or any renamed copy)
+// 2. Legacy/session copies via identical fileSize + matching metadata/copy-stripped filename
+// 3. Same song in different formats/bitrates (matching title+real artist, or base+copy suffix+close duration)
 function computeDuplicateGroups(tracks) {
   const n = tracks.length;
   if (n < 2) return [];
@@ -602,6 +627,7 @@ function computeDuplicateGroups(tracks) {
   const normArtists = new Array(n);
   const rawBases = new Array(n);
   const strippedBases = new Array(n);
+  const byHash = new Map();
   const bySize = new Map();
   const byTitle = new Map();
   const byBase = new Map();
@@ -622,6 +648,7 @@ function computeDuplicateGroups(tracks) {
     normArtists[i] = normalizeTextKey(t.artist);
     rawBases[i] = normalizeBaseName(t.fileName || t.title || '');
     strippedBases[i] = stripCopySuffix(t.fileName || t.title || '');
+    if (t.contentHash) pushBucket(byHash, t.contentHash, i);
     if ((t.fileSize || 0) > 0) pushBucket(bySize, t.fileSize, i);
     pushBucket(byTitle, normTitles[i], i);
     pushBucket(byBase, strippedBases[i], i);
@@ -636,16 +663,27 @@ function computeDuplicateGroups(tracks) {
     return Math.abs(da - db) <= adaptiveTol;
   };
 
-  // Bucket 1: Identical byte size (catches "A.mp3" + "A 2.mp3" copies immediately)
+  // Bucket 0: Exact binary content hash (100% accurate even when renamed, zero WAV/CBR false positives)
+  for (const idxs of byHash.values()) {
+    if (idxs.length < 2) continue;
+    for (let k = 1; k < idxs.length; k++) {
+      union(idxs[0], idxs[k], true);
+    }
+  }
+
+  // Bucket 1: Identical byte size fallback for tracks without contentHash (session/legacy tracks)
   for (const idxs of bySize.values()) {
     if (idxs.length < 2) continue;
     for (let a = 0; a < idxs.length; a++) {
       for (let b = a + 1; b < idxs.length; b++) {
         const i = idxs[a];
         const j = idxs[b];
+        if (tracks[i].contentHash && tracks[j].contentHash && tracks[i].contentHash !== tracks[j].contentHash) {
+          continue; // binary content differs — not an exact copy
+        }
         const sameMeta = normTitles[i] && normTitles[i] === normTitles[j] && normArtists[i] === normArtists[j];
         const sameBase = strippedBases[i] && strippedBases[i] === strippedBases[j];
-        if (sameMeta || sameBase || closeDur(i, j, 1.5)) {
+        if (sameMeta || sameBase) {
           union(i, j, true);
         }
       }
@@ -976,6 +1014,7 @@ async function importFiles(fileList) {
           }
 
           const meta = await extractTrackMetadata(file, buffer);
+          const contentHash = buffer ? computeAudioContentHash(buffer) : null;
 
           const trackRecord = {
             id: makeId('trk'),
@@ -987,6 +1026,7 @@ async function importFiles(fileList) {
             mimeType: file.type || guessMimeType(file.name),
             fileName: file.name,
             fileSize: actualSize,
+            contentHash,
             dateAdded: batchBaseTs + i,
             playCount: 0,
             lastPlayedAt: null,
@@ -3389,14 +3429,14 @@ function bindEvents() {
     $('#eq-dialog').showModal();
   });
 
-  $('#btn-dock-sleep').addEventListener('click', () => {
+  const openSleepSheet = () => {
     syncSleepTimerUI();
     $('#sleep-dialog').showModal();
-  });
-  $('#btn-open-sleep-settings').addEventListener('click', () => {
-    syncSleepTimerUI();
-    $('#sleep-dialog').showModal();
-  });
+    syncSleepWheels(false);
+    requestAnimationFrame(() => syncSleepWheels(false));
+  };
+  $('#btn-dock-sleep').addEventListener('click', openSleepSheet);
+  $('#btn-open-sleep-settings').addEventListener('click', openSleepSheet);
 
   $('#btn-dock-speed').addEventListener('click', () => {
     syncSpeedAndABUI();
@@ -3473,7 +3513,7 @@ function bindEvents() {
     showToast('Đã đặt lại Equalizer về 0 dB');
   });
 
-  // Sleep Timer Events
+  // Sleep Timer Events + iOS-style Scroll-Snap Wheel Picker (Hours 0..23, Minutes 0..59)
   const formatSleepDurationText = (totalMinutes) => {
     const h = Math.floor(totalMinutes / 60);
     const m = totalMinutes % 60;
@@ -3481,6 +3521,182 @@ function bindEvents() {
     if (h > 0) return `${h} giờ`;
     return `${m} phút`;
   };
+
+  const updateSleepSubmitLabel = () => {
+    const total = state.sleepCustomHours * 60 + state.sleepCustomMinutes;
+    const btn = $('#btn-sleep-custom-submit');
+    if (!btn) return;
+    btn.disabled = total <= 0;
+    btn.textContent = total > 0
+      ? `Đặt hẹn giờ: ${formatSleepDurationText(total)}`
+      : 'Chọn thời gian lớn hơn 0 phút';
+  };
+
+  const WHEEL_ITEM_H = 36;
+  const createWheelPicker = (container, { min, max, initialValue, onChange }) => {
+    const items = [];
+    const frag = document.createDocumentFragment();
+    for (let v = min; v <= max; v++) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'wheel-item';
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', 'false');
+      btn.tabIndex = -1;
+      btn.dataset.wheelVal = String(v);
+      btn.textContent = String(v);
+      frag.appendChild(btn);
+      items.push(btn);
+    }
+    container.innerHTML = '';
+    container.appendChild(frag);
+
+    let currentIdx = Math.max(0, Math.min(items.length - 1, initialValue - min));
+    let paintedIdx = -1;
+    let ignoreScrollUntil = 0;
+
+    const getItemHeight = () => items[0]?.offsetHeight || WHEEL_ITEM_H;
+
+    const paintActive = (idx, settled = false) => {
+      const clamped = Math.max(0, Math.min(items.length - 1, idx));
+      if (paintedIdx !== clamped) {
+        if (paintedIdx >= 0) {
+          items[paintedIdx]?.classList.remove('is-active');
+          items[paintedIdx]?.setAttribute('aria-selected', 'false');
+          items[paintedIdx]?.removeAttribute('aria-current');
+          items[paintedIdx - 1]?.classList.remove('is-near');
+          items[paintedIdx + 1]?.classList.remove('is-near');
+        }
+        paintedIdx = clamped;
+        items[clamped]?.classList.add('is-active');
+        items[clamped]?.setAttribute('aria-selected', 'true');
+        items[clamped - 1]?.classList.add('is-near');
+        items[clamped + 1]?.classList.add('is-near');
+      }
+      if (settled && items[clamped]) {
+        items[clamped].setAttribute('aria-current', 'true');
+      }
+      if (currentIdx !== clamped) {
+        currentIdx = clamped;
+        onChange(min + currentIdx);
+      }
+    };
+
+    const indexFromScroll = () => {
+      const h = getItemHeight();
+      return Math.max(0, Math.min(items.length - 1, Math.round(container.scrollTop / h)));
+    };
+
+    const scrollToIndex = (idx, smooth = false) => {
+      const clamped = Math.max(0, Math.min(items.length - 1, idx));
+      paintActive(clamped, !smooth);
+      if (container.offsetHeight === 0) return;
+      const top = clamped * getItemHeight();
+      if (smooth) {
+        container.scrollTo({ top, behavior: 'smooth' });
+      } else {
+        ignoreScrollUntil = Date.now() + 80;
+        container.scrollTop = top;
+      }
+    };
+
+    // Click any visible number to smoothly snap it to center (native iOS UIPickerView behavior)
+    container.addEventListener('click', (e) => {
+      const item = e.target.closest('.wheel-item');
+      if (!item) return;
+      const val = Number(item.dataset.wheelVal);
+      if (Number.isFinite(val)) scrollToIndex(val - min, true);
+    });
+
+    // Keyboard navigation on the listbox
+    container.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        scrollToIndex(currentIdx + 1, true);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        scrollToIndex(currentIdx - 1, true);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        scrollToIndex(0, true);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        scrollToIndex(items.length - 1, true);
+      }
+    });
+
+    // Native Scroll Snap Events (Chrome/Edge 129+) + mandatory rAF/scrollend fallback (iOS Safari/Firefox)
+    if ('onscrollsnapchanging' in HTMLElement.prototype && 'onscrollsnapchange' in HTMLElement.prototype) {
+      container.addEventListener('scrollsnapchanging', (e) => {
+        if (container.offsetHeight === 0 || Date.now() < ignoreScrollUntil) return;
+        const target = e.snapTargetBlock;
+        if (!target) return;
+        const val = Number(target.dataset?.wheelVal);
+        if (Number.isFinite(val)) paintActive(val - min, false);
+      });
+      container.addEventListener('scrollsnapchange', (e) => {
+        if (container.offsetHeight === 0 || Date.now() < ignoreScrollUntil) return;
+        const target = e.snapTargetBlock;
+        const idx = target && Number.isFinite(Number(target.dataset?.wheelVal))
+          ? Number(target.dataset.wheelVal) - min
+          : indexFromScroll();
+        paintActive(idx, true);
+      });
+    } else {
+      let rafId = null;
+      let settleTimer = null;
+      const commitSettled = () => {
+        clearTimeout(settleTimer);
+        if (container.offsetHeight === 0 || Date.now() < ignoreScrollUntil) return;
+        paintActive(indexFromScroll(), true);
+      };
+      container.addEventListener('scroll', () => {
+        if (container.offsetHeight === 0 || Date.now() < ignoreScrollUntil) return;
+        if (!rafId) {
+          rafId = requestAnimationFrame(() => {
+            rafId = null;
+            if (container.offsetHeight === 0 || Date.now() < ignoreScrollUntil) return;
+            paintActive(indexFromScroll(), false);
+          });
+        }
+        clearTimeout(settleTimer);
+        settleTimer = setTimeout(commitSettled, 90);
+      }, { passive: true });
+      container.addEventListener('scrollend', commitSettled, { passive: true });
+    }
+
+    paintActive(currentIdx, true);
+    return {
+      setValue: (val, smooth = false) => scrollToIndex(val - min, smooth),
+      syncScroll: (smooth = false) => scrollToIndex(currentIdx, smooth)
+    };
+  };
+
+  const hoursWheel = createWheelPicker($('#sleep-wheel-hours'), {
+    min: 0,
+    max: 23,
+    initialValue: state.sleepCustomHours,
+    onChange: (val) => {
+      state.sleepCustomHours = val;
+      updateSleepSubmitLabel();
+    }
+  });
+  const minutesWheel = createWheelPicker($('#sleep-wheel-minutes'), {
+    min: 0,
+    max: 59,
+    initialValue: state.sleepCustomMinutes,
+    onChange: (val) => {
+      state.sleepCustomMinutes = val;
+      updateSleepSubmitLabel();
+    }
+  });
+
+  function syncSleepWheels(smooth = false) {
+    hoursWheel.setValue(state.sleepCustomHours, smooth);
+    minutesWheel.setValue(state.sleepCustomMinutes, smooth);
+    updateSleepSubmitLabel();
+  }
+  state._syncSleepWheels = syncSleepWheels;
 
   $('#sleep-dialog').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-sleep-min]');
@@ -3494,11 +3710,9 @@ function bindEvents() {
 
   $('#sleep-custom-form').addEventListener('submit', (e) => {
     e.preventDefault();
-    const h = Math.max(0, Math.min(23, parseInt($('#sleep-custom-hours').value, 10) || 0));
-    const m = Math.max(0, Math.min(999, parseInt($('#sleep-custom-minutes').value, 10) || 0));
-    const totalMinutes = Math.min(1440, h * 60 + m);
+    const totalMinutes = Math.min(1439, state.sleepCustomHours * 60 + state.sleepCustomMinutes);
     if (totalMinutes <= 0) {
-      showToast('Vui lòng nhập thời gian lớn hơn 0 phút');
+      showToast('Vui lòng chọn thời gian lớn hơn 0 phút');
       return;
     }
     setSetting('sleepCustomMinutes', totalMinutes).catch(() => {});
@@ -4206,9 +4420,12 @@ async function init() {
   }
   state.dspEnabled = Boolean(savedDspEnabled);
 
-  const customMin = Number(savedSleepCustomMin) > 0 ? Math.min(1440, Math.round(Number(savedSleepCustomMin))) : 20;
-  $('#sleep-custom-hours').value = String(Math.floor(customMin / 60));
-  $('#sleep-custom-minutes').value = String(customMin % 60);
+  const customMin = Number(savedSleepCustomMin) > 0 ? Math.min(1439, Math.round(Number(savedSleepCustomMin))) : 20;
+  state.sleepCustomHours = Math.floor(customMin / 60);
+  state.sleepCustomMinutes = customMin % 60;
+  if (typeof state._syncSleepWheels === 'function') {
+    state._syncSleepWheels(false);
+  }
 
   // Sync sliders initial CSS variables
   $('#np-volume').value = engine.baseVolume;

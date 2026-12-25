@@ -2163,10 +2163,139 @@ dialog::backdrop {
   gap: 10px;
 }
 
-.sleep-custom-inputs {
+/* iOS-style Scroll-Snap Time Wheel Picker */
+.sleep-wheel-picker {
+  --wheel-item-h: 36px;
+  --wheel-h: 180px;
+  position: relative;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  grid-template-rows: var(--wheel-h);
+  height: var(--wheel-h);
+  border-radius: 16px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  overflow: clip;
+  contain: layout style paint;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.sleep-wheel-highlight {
+  position: absolute;
+  inset-inline: 8px;
+  top: 50%;
+  height: var(--wheel-item-h);
+  transform: translateY(-50%);
+  border-radius: 10px;
+  background: var(--surface-hover);
+  border: 1px solid var(--border);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.sleep-wheel-col {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--wheel-h);
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  z-index: 2;
+}
+
+.wheel-scroll {
+  position: relative;
+  width: 100%;
+  height: var(--wheel-h);
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scroll-snap-type: y mandatory;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  outline: none;
+}
+
+.wheel-scroll:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+  border-radius: 12px;
+}
+
+.wheel-scroll::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.wheel-scroll::before,
+.wheel-scroll::after {
+  content: "";
+  display: block;
+  height: calc((var(--wheel-h) - var(--wheel-item-h)) / 2);
+  pointer-events: none;
+}
+
+.wheel-item {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 100%;
+  height: var(--wheel-item-h);
+  padding: 0 calc(50% + 10px) 0 0;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 1.12rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  scroll-snap-align: center;
+  scroll-snap-stop: normal;
+  opacity: 0.36;
+  transition: opacity 0.12s ease, color 0.12s ease;
+}
+
+.wheel-item.is-near {
+  opacity: 0.68;
+  font-size: 1.2rem;
+}
+
+.wheel-item.is-active {
+  color: var(--text);
+  font-size: 1.38rem;
+  font-weight: 700;
+  opacity: 1;
+}
+
+.sleep-wheel-unit {
+  position: absolute;
+  left: calc(50% + 4px);
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 0.9rem;
+  font-weight: 650;
+  color: var(--text);
+  pointer-events: none;
+}
+
+.sleep-wheel-mask {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+  background: linear-gradient(
+    to bottom,
+    var(--bg-elevated) 0%,
+    transparent 34%,
+    transparent 66%,
+    var(--bg-elevated) 100%
+  );
 }
 
 /* Speed & A-B Loop */

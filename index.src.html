@@ -533,7 +533,7 @@
           <div class="settings-card">
             <div class="setting-row">
               <div>
-                <p class="setting-title">Aura Music <span id="app-version-badge" class="accent-pill">v1.9.12</span></p>
+                <p class="setting-title">Aura Music <span id="app-version-badge" class="accent-pill">v1.9.13</span></p>
                 <p id="sw-version-text" class="setting-desc">Service Worker: đang kiểm tra...</p>
               </div>
               <button type="button" id="btn-check-update" class="btn btn--surface btn--sm">Cập nhật</button>
@@ -837,17 +837,19 @@
 
       <form id="sleep-custom-form" class="sleep-custom-form">
         <span class="setting-title">Tùy chỉnh thời gian</span>
-        <div class="sleep-custom-inputs">
-          <div class="form-field">
-            <label for="sleep-custom-hours">Giờ</label>
-            <input id="sleep-custom-hours" type="number" inputmode="numeric" min="0" max="23" value="0">
+        <div class="sleep-wheel-picker" role="group" aria-label="Cuộn chọn thời gian tắt nhạc">
+          <div class="sleep-wheel-highlight" aria-hidden="true"></div>
+          <div class="sleep-wheel-col">
+            <div id="sleep-wheel-hours" class="wheel-scroll" role="listbox" tabindex="0" aria-label="Chọn số giờ"></div>
+            <span class="sleep-wheel-unit" aria-hidden="true">giờ</span>
           </div>
-          <div class="form-field">
-            <label for="sleep-custom-minutes">Phút</label>
-            <input id="sleep-custom-minutes" type="number" inputmode="numeric" min="0" max="999" value="20" placeholder="vd: 25">
+          <div class="sleep-wheel-col">
+            <div id="sleep-wheel-minutes" class="wheel-scroll" role="listbox" tabindex="0" aria-label="Chọn số phút"></div>
+            <span class="sleep-wheel-unit" aria-hidden="true">phút</span>
           </div>
+          <div class="sleep-wheel-mask" aria-hidden="true"></div>
         </div>
-        <button type="submit" class="btn btn--accent btn--full">Đặt hẹn giờ tùy chỉnh</button>
+        <button type="submit" id="btn-sleep-custom-submit" class="btn btn--accent btn--full">Đặt hẹn giờ: 20 phút</button>
       </form>
 
       <button type="button" id="btn-sleep-eot" class="btn btn--surface btn--full sleep-eot-btn">Tắt khi hết bài đang phát</button>
