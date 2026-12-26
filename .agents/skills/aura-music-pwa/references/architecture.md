@@ -1,6 +1,6 @@
 # Aura Music PWA — Architecture Reference
 
-Current baseline: **`v1.9.15`** (`aura-music-shell-v27`).
+Current baseline: **`v1.9.16`** (`aura-music-shell-v28`).
 
 ## 1. File Map (`D:\dev\aura-music-pwa`)
 
@@ -28,7 +28,7 @@ Current baseline: **`v1.9.15`** (`aura-music-shell-v27`).
     - Endpoints: `GET /health`, `POST /api/download` (Bearer `API_PIN` auth, CORS allowlist via comma-separated `ALLOWED_ORIGIN`), `GET /proxy` (HMAC-SHA256 signed 15-min TTL with SSRF checks).
     - Live Worker env vars configured in Cloudflare Dashboard: `ALLOWED_ORIGIN`, `API_PIN` (Secret), `UPSTREAM_MODE=rapidapi`, `UPSTREAM_API_URL`, `UPSTREAM_RAPIDAPI_HOST`, `UPSTREAM_API_KEY` (Secret).
 
-## 2. Performance Baselines (`v1.9.15`)
+## 2. Performance Baselines (`v1.9.16`)
 
 - Bundled & minified payload: `dist/app.min.js` (~138.5 KB raw / ~41.6 KB gzip), `dist/styles.min.css` (~50.9 KB raw / ~10.0 KB gzip), `sw.js` (~6.5 KB raw / ~2.5 KB gzip), `index.html` (~49.8 KB raw / ~10.6 KB gzip) — **~64.7 KB gzip total**.
 - Startup: 1 IndexedDB transaction + 2 code asset requests (`styles.min.css`, `app.min.js`).

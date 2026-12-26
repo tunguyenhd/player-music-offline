@@ -2844,17 +2844,23 @@ html.is-standalone .np-dialog {
   }
 }
 
-/* Native-app feel: no text selection / callouts on UI chrome */
-body {
+/* Native-app feel: completely disable accidental text selection / callouts on UI chrome */
+html,
+body,
+*,
+*::before,
+*::after {
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
 }
 
 input,
-textarea {
+textarea,
+[contenteditable="true"] {
   -webkit-user-select: text;
   user-select: text;
+  -webkit-touch-callout: default;
 }
 
 /* iOS Safari zooms the page when focusing inputs below 16px */

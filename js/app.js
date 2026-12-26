@@ -27,7 +27,7 @@ import {
 } from './metadata.js';
 import { AudioEngine, EQ_BANDS, EQ_PRESETS } from './audio-engine.js';
 
-const APP_VERSION = '1.9.15';
+const APP_VERSION = '1.9.16';
 const QUICK_POS_KEY = 'aura_last_pos';
 
 function saveQuickPosition(trackId, pos) {
@@ -351,6 +351,21 @@ function initIOSViewportAndFeatures() {
   for (const evt of ['gesturestart', 'gesturechange', 'gestureend']) {
     document.addEventListener(evt, (e) => e.preventDefault(), { passive: false });
   }
+
+  // Block accidental text selection on double/triple-click or drag outside text inputs
+  const isEditableTarget = (node) => {
+    const el = node && node.nodeType === 1 ? node : node?.parentElement;
+    return Boolean(el && el.closest('input, textarea, [contenteditable="true"]'));
+  };
+  document.addEventListener('selectstart', (e) => {
+    if (isEditableTarget(e.target)) return;
+    e.preventDefault();
+  });
+  document.addEventListener('mousedown', (e) => {
+    if (e.detail > 1 && !isEditableTarget(e.target)) {
+      e.preventDefault();
+    }
+  });
 
   let lastTouchY = 0;
   let touchScroller = null;

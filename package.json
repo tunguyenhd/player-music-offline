@@ -1,6 +1,6 @@
 {
   "name": "aura-music-pwa",
-  "version": "1.9.15",
+  "version": "1.9.16",
   "description": "WebApp nghe nhạc PWA chuẩn iPhone (Add to Home Screen) với lưu trữ offline, đọc ID3/M4A, Equalizer và điều khiển màn hình khóa.",
   "type": "module",
   "scripts": {
