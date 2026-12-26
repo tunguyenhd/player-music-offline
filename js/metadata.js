@@ -1,5 +1,5 @@
 // Pure-JS offline audio tag parser (ID3v2 for MP3, MP4/M4A atoms for Apple audio, FLAC metadata)
-// Plus LRC synced lyrics parser, cover art compressor, and accent color extractor.
+// Plus cover art compressor and accent color extractor.
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
 const latin1Decoder = new TextDecoder('iso-8859-1', { fatal: false });
@@ -111,15 +111,6 @@ function parseID3v2(buffer) {
     } else if ((frameId === 'TYER' || frameId === 'TDRC' || frameId === 'TYE') && frameBytes.length > 1) {
       const y = decodeId3Text(frameBytes.subarray(1), frameBytes[0]);
       if (y) result.year = y.slice(0, 4);
-    } else if ((frameId === 'USLT' || frameId === 'ULT') && frameBytes.length > 5) {
-      const enc = frameBytes[0];
-      const isWide = enc === 1 || enc === 2;
-      const descEnd = findNullTerminator(frameBytes, 4, isWide);
-      const textStart = descEnd + (isWide ? 2 : 1);
-      if (textStart < frameBytes.length) {
-        const lyr = decodeId3Text(frameBytes.subarray(textStart), enc);
-        if (lyr) result.lyrics = lyr;
-      }
     } else if ((frameId === 'APIC' || frameId === 'PIC') && !result.coverBlob && frameBytes.length > 10) {
       const enc = frameBytes[0];
       const isWide = enc === 1 || enc === 2;
@@ -217,7 +208,6 @@ function parseMP4(buffer) {
               else if (type === 'aART' && !result.artist) result.artist = text;
               else if (type === '\xa9alb') result.album = text;
               else if (type === '\xa9day') result.year = text.slice(0, 4);
-              else if (type === '\xa9lyr') result.lyrics = text;
             }
             break;
           }
@@ -296,7 +286,6 @@ function parseFLAC(buffer) {
               else if (key === 'ARTIST') result.artist = val;
               else if (key === 'ALBUM') result.album = val;
               else if (key === 'DATE') result.year = val.slice(0, 4);
-              else if (key === 'LYRICS' || key === 'UNSYNCEDLYRICS') result.lyrics = val;
             }
           }
         }
@@ -606,7 +595,6 @@ export async function extractTrackMetadata(file, arrayBuffer = null) {
   const artist = tags.artist || fallback.artist;
   const album = tags.album || 'Thư viện cá nhân';
   const year = tags.year || '';
-  const lyrics = tags.lyrics || '';
 
   const [coverResult, duration] = await Promise.all([
     processCoverImage(tags.coverBlob).catch(() => ({ coverDataUrl: null, coverThumb: null, accentColor: null })),
@@ -621,52 +609,11 @@ export async function extractTrackMetadata(file, arrayBuffer = null) {
     artist,
     album,
     year,
-    lyrics,
     duration,
     coverDataUrl,
     coverThumb,
     accentColor: accentColor || palette.accent
   };
-}
-
-export function parseLyrics(rawLyrics) {
-  if (!rawLyrics || !rawLyrics.trim()) {
-    return { synced: false, lines: [] };
-  }
-
-  const timeTagRegex = /\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
-  const syncedLines = [];
-  const rawLines = rawLyrics.replace(/\r\n/g, '\n').split('\n');
-
-  for (const line of rawLines) {
-    const matches = [...line.matchAll(timeTagRegex)];
-    if (matches.length > 0) {
-      const text = line.replace(timeTagRegex, '').trim();
-      for (const m of matches) {
-        const min = parseInt(m[1], 10);
-        const sec = parseInt(m[2], 10);
-        const fracStr = m[3] || '0';
-        const frac = parseInt(fracStr.padEnd(3, '0').slice(0, 3), 10) / 1000;
-        syncedLines.push({
-          time: min * 60 + sec + frac,
-          text: text || '♪'
-        });
-      }
-    }
-  }
-
-  if (syncedLines.length >= 2) {
-    syncedLines.sort((a, b) => a.time - b.time);
-    return { synced: true, lines: syncedLines };
-  }
-
-  // Plain unsynced lyrics
-  const plainLines = rawLines
-    .map((line) => line.replace(/^\[[a-zA-Z]+:[^\]]*\]$/, '').trim())
-    .filter((line) => line.length > 0)
-    .map((text) => ({ time: null, text }));
-
-  return { synced: false, lines: plainLines };
 }
 
 export function formatTime(seconds) {

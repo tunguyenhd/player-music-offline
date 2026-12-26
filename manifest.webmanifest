@@ -1,7 +1,7 @@
 {
   "name": "Aura Music — Nghe Nhạc Offline",
   "short_name": "Aura Music",
-  "description": "Trình phát nhạc PWA mượt mà cho iPhone: chọn tệp nhạc trực tiếp, lưu trữ offline, Equalizer 5 băng tần, lời bài hát đồng bộ và điều khiển màn hình khóa.",
+  "description": "Trình phát nhạc PWA mượt mà cho iPhone: chọn tệp nhạc trực tiếp, lưu trữ offline, Equalizer 5 băng tần và điều khiển màn hình khóa.",
   "lang": "vi",
   "start_url": "./index.html",
   "scope": "./",

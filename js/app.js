@@ -22,13 +22,33 @@ import {
   processCoverImage,
   makeThumbFromDataUrl,
   getFallbackPalette,
-  parseLyrics,
   formatTime,
   formatBytes
 } from './metadata.js';
 import { AudioEngine, EQ_BANDS, EQ_PRESETS } from './audio-engine.js';
 
-const APP_VERSION = '1.9.14';
+const APP_VERSION = '1.9.15';
+const QUICK_POS_KEY = 'aura_last_pos';
+
+function saveQuickPosition(trackId, pos) {
+  if (!trackId || !Number.isFinite(pos) || pos < 0) return;
+  try {
+    localStorage.setItem(QUICK_POS_KEY, JSON.stringify({ id: trackId, pos, ts: Date.now() }));
+  } catch {}
+}
+
+function readQuickPosition(trackId) {
+  if (!trackId) return null;
+  try {
+    const raw = localStorage.getItem(QUICK_POS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.id === trackId && Number.isFinite(parsed.pos) && parsed.pos >= 0) {
+      return parsed.pos;
+    }
+  } catch {}
+  return null;
+}
 
 // Reuse a single locale collator for fast O(N log N) sorting
 const viCollator = new Intl.Collator('vi', { sensitivity: 'base', numeric: true });
@@ -80,12 +100,8 @@ const state = {
   repeat: 'off', // 'off' | 'all' | 'one'
 
   // UI states
-  npMode: 'artwork', // 'artwork' | 'lyrics'
   showRemainingTime: false,
   isSeeking: false,
-  parsedLyrics: { synced: false, lines: [] },
-  lyricNodes: [],
-  activeLyricIndex: -1,
   lastShownSec: -1,
   lastShownDur: -1,
   lastShownRemaining: false,
@@ -95,7 +111,6 @@ const state = {
   playlistPickerTrackId: null,
   editTargetTrackId: null,
   editCoverDraft: undefined, // undefined = unchanged, null = removed, string = new dataURL
-  lrcTargetTrackId: null,
   theme: 'dark',
   lastPositionSaveAt: 0,
   deferredInstallPrompt: null,
@@ -104,6 +119,8 @@ const state = {
   coverCache: new Map(), // trackId -> full-size cover dataURL (small LRU)
   preloadedTracks: new Map(), // trackId -> { objectUrl, coverUrl } (keeps both prev & next ready synchronously!)
   swAudioReady: false, // confirmed via PING_AUDIO_STREAM handshake with SW v8+
+  swKeepaliveTimer: null,
+  lastRecoveryKey: null,
   bgPendingUiSync: false, // true if track changed while screen locked; syncs DOM on unlock
   trackPersistTimer: null,
   dspEnabled: false, // Persisted EQ/DSP toggle state (auto-engages on first play gesture after reopen)
@@ -118,6 +135,8 @@ const state = {
   dlFormat: 'mp3', // 'mp3' | 'm4a' | 'webm' | 'aac' | 'flac' | 'opus' | 'ogg' | 'wav' | '360' | '480' | '720' | '1080'
   dlHistory: [],
   dlBusy: false,
+  isPickingFolder: false,
+  isTestingApi: false,
   isImporting: false,
   duplicateGroups: [], // [{ id, reason, reasonLabel, tracks: [...] }]
   sleepCustomHours: 0,
@@ -161,7 +180,7 @@ function renderCoverHTML(track, fallbackSeed = 'aura', fullUrl = null) {
   return `<div class="cover-fallback" style="background: linear-gradient(135deg, ${pal.bg1}, ${pal.bg2});">${ICON_NOTE_SVG}</div>`;
 }
 
-const COVER_CACHE_MAX = 10;
+const COVER_CACHE_MAX = 6;
 
 function putCoverCache(trackId, dataUrl) {
   if (!trackId || !dataUrl) return;
@@ -347,7 +366,7 @@ function initIOSViewportAndFeatures() {
         touchCanScroll = false;
         return;
       }
-      touchScroller = e.target.closest('.wheel-scroll, .app-main, .sheet-body, .lyrics-scroll');
+      touchScroller = e.target.closest('.wheel-scroll, .app-main, .sheet-body');
       touchCanScroll = Boolean(touchScroller && touchScroller.scrollHeight > touchScroller.clientHeight + 1);
     }
   }, { passive: true });
@@ -413,9 +432,12 @@ function probeSwAudioSupport() {
       clearTimeout(timer);
       state.swAudioReady = Boolean(e.data?.ok);
       updateVersionUI(e.data?.version || null);
-      if (state.swAudioReady && state.queue.length >= 2) {
-        warmSwAdjacentNow();
-        preloadAdjacentTracks().catch(() => {});
+      if (state.swAudioReady) {
+        if (engine.isPlaying) startSwKeepalive();
+        if (state.queue.length >= 1) {
+          warmSwAdjacentNow();
+          preloadAdjacentTracks().catch(() => {});
+        }
       }
     };
     ctrl.postMessage({ type: 'PING_AUDIO_STREAM' }, [channel.port2]);
@@ -518,17 +540,13 @@ async function updateStorageDisplay() {
   }
 }
 
-// File Import (Audio & .LRC) with iOS batch resilience & 2-tier deduplication
+// File Import (Audio) with iOS batch resilience & 2-tier deduplication
 const AUDIO_EXT_RE = /\.(mp3|m4a|m4b|m4r|aac|wav|flac|ogg|oga|opus|webm|weba|mp4|caf|aif|aiff|aifc|alac|wma|amr|3gp|mka|mpeg|mpga|mp2)$/i;
 
 function isAudioFile(file) {
   if (!file) return false;
   if (file.type && (file.type.startsWith('audio/') || file.type === 'application/ogg')) return true;
   return AUDIO_EXT_RE.test(file.name || '');
-}
-
-function isLrcFile(file) {
-  return /\.(lrc|txt)$/i.test(file?.name || '');
 }
 
 function normalizeTextKey(str) {
@@ -920,10 +938,9 @@ async function importFiles(fileList) {
   }
 
   const audioFiles = files.filter(isAudioFile);
-  const lrcFiles = files.filter((f) => !isAudioFile(f) && isLrcFile(f));
-  const unsupportedCount = files.length - audioFiles.length - lrcFiles.length;
+  const unsupportedCount = files.length - audioFiles.length;
 
-  if (!audioFiles.length && !lrcFiles.length) {
+  if (!audioFiles.length) {
     showToast('Không tìm thấy tệp nhạc hợp lệ (MP3, M4A, FLAC, WAV, OGG, AAC, OPUS)');
     return { importedCount: 0, duplicateCount: 0, failedCount: 0, newlyAdded: [] };
   }
@@ -948,7 +965,6 @@ async function importFiles(fileList) {
   let failedCount = 0;
   let quotaExceeded = false;
   let readErrorCount = 0;
-  let lrcAttachedCount = 0;
   const newlyAdded = [];
   const ios = isIOSDevice();
   const batchBaseTs = Date.now();
@@ -1016,7 +1032,6 @@ async function importFiles(fileList) {
             playCount: 0,
             lastPlayedAt: null,
             isFavorite: false,
-            lyrics: meta.lyrics || '',
             hasCover: Boolean(meta.coverDataUrl),
             coverThumb: meta.coverThumb || null,
             accentColor: meta.accentColor
@@ -1055,29 +1070,6 @@ async function importFiles(fileList) {
 
     await loadLibraryData();
 
-    // Match .lrc files to newly imported or existing tracks by filename
-    for (const lrcFile of lrcFiles) {
-      try {
-        const text = await lrcFile.text();
-        const base = normalizeBaseName(lrcFile.name);
-        const matched = state.tracks.find(
-          (t) => normalizeBaseName(t.fileName || '') === base || normalizeBaseName(t.title || '') === base
-        );
-        if (matched) {
-          await updateTrackMeta(matched.id, { lyrics: text });
-          lrcAttachedCount++;
-        }
-      } catch (err) {
-        console.error('LRC import error:', lrcFile.name, err);
-      }
-    }
-
-    if (lrcAttachedCount > 0) {
-      await loadLibraryData();
-      const cur = getCurrentTrack();
-      if (cur) renderLyricsView(cur);
-    }
-
     // Check if any newly imported tracks triggered duplicate-warning groups (e.g. copied file "A 2")
     const newlyAddedIds = new Set(newlyAdded.map((t) => t.id));
     let warnedDupCount = 0;
@@ -1102,9 +1094,6 @@ async function importFiles(fileList) {
     }
     if (warnedDupCount > 0) {
       parts.push(`cảnh báo ${warnedDupCount} bản trùng (bấm Xem để kiểm tra)`);
-    }
-    if (lrcAttachedCount > 0) {
-      parts.push(`gắn ${lrcAttachedCount} tệp lời`);
     }
     if (quotaExceeded) {
       parts.push(`đầy bộ nhớ (${failedCount} bài chưa lưu — hãy dọn bớt nhạc hoặc kiểm tra bộ nhớ máy)`);
@@ -1232,12 +1221,31 @@ function warmSwAdjacentNow() {
   const ids = [curId];
   if (state.queue.length >= 2) {
     const nextId = state.queue[(state.queueIndex + 1) % state.queue.length];
-    const prevId = state.queue[(state.queueIndex - 1 + state.queue.length) % state.queue.length];
     if (nextId && nextId !== curId) ids.push(nextId);
-    if (prevId && prevId !== curId && prevId !== nextId) ids.push(prevId);
   }
   const swIds = ids.filter((id) => state.trackMap.has(id));
   if (swIds.length) warmSwAudioCache(swIds);
+}
+
+function stopSwKeepalive() {
+  if (state.swKeepaliveTimer) {
+    clearInterval(state.swKeepaliveTimer);
+    state.swKeepaliveTimer = null;
+  }
+}
+
+function startSwKeepalive() {
+  stopSwKeepalive();
+  if (!canUseSwAudio()) return;
+  state.swKeepaliveTimer = setInterval(() => {
+    if (!engine.isPlaying || !canUseSwAudio()) {
+      stopSwKeepalive();
+      return;
+    }
+    try {
+      navigator.serviceWorker.controller.postMessage({ type: 'KEEPALIVE_AUDIO' });
+    } catch {}
+  }, 20000);
 }
 
 function clearPreloadedTracks(keepIds = null) {
@@ -1251,45 +1259,49 @@ function clearPreloadedTracks(keepIds = null) {
   }
 }
 
-// Pre-warm BOTH next & previous tracks (in SW RAM + 2-slot Blob fallback) while awake
-// so Lock Screen Next & Back execute synchronously with ZERO IndexedDB latency on iOS.
+// Pre-warm current + next track in SW RAM (<=28MB budget) without duplicating 50MB+ of audio Blobs
+// inside WebContent RAM — drastically lowers background memory pressure against iOS Jetsam kills.
 async function preloadAdjacentTracks() {
-  if (state.queue.length < 2 || state.queueIndex < 0) return;
+  if (state.queue.length < 1 || state.queueIndex < 0) return;
   const curId = state.queue[state.queueIndex];
-  const nextId = state.queue[(state.queueIndex + 1) % state.queue.length];
-  const prevId = state.queue[(state.queueIndex - 1 + state.queue.length) % state.queue.length];
-  const adjIds = Array.from(new Set([nextId, prevId].filter((id) => id && id !== curId)));
-  if (!adjIds.length) return;
-
-  // 1. Warm Service Worker 3-track RAM cache (cur + next + prev) for <1ms HTTP 206 range responses
-  const swWarmIds = [curId, ...adjIds].filter((id) => state.trackMap.has(id));
-  if (swWarmIds.length) warmSwAudioCache(swWarmIds);
-
-  // 2. Keep only adjacent Blob URLs in RAM (evict stale entries)
-  clearPreloadedTracks(adjIds);
-
+  const nextId = state.queue.length >= 2
+    ? state.queue[(state.queueIndex + 1) % state.queue.length]
+    : null;
   const swActive = canUseSwAudio();
-  for (const id of adjIds) {
-    const trackObj = state.trackMap.get(id);
-    if (!trackObj) continue;
-    const coverUrl = await getFullCoverUrl(trackObj);
 
-    if (state.preloadedTracks.has(id)) continue;
-    // Skip duplicating giant lossless files (>25MB) when SW 206 streaming is active
-    if (swActive && (trackObj.fileSize || 0) > 25 * 1024 * 1024) continue;
-
-    const blob = await getTrackAudioBlob(id).catch(() => null);
-    if (!blob || state.preloadedTracks.has(id)) continue;
-    // Verify queue hasn't moved away while reading
-    const nowNext = state.queue[(state.queueIndex + 1) % state.queue.length];
-    const nowPrev = state.queue[(state.queueIndex - 1 + state.queue.length) % state.queue.length];
-    if (id !== nowNext && id !== nowPrev) continue;
-
-    state.preloadedTracks.set(id, {
-      objectUrl: URL.createObjectURL(blob),
-      coverUrl
-    });
+  if (swActive) {
+    const swWarmIds = [curId, nextId].filter((id) => id && state.trackMap.has(id));
+    if (swWarmIds.length) warmSwAudioCache(swWarmIds);
+    // Keep WebContent RAM lean when SW HTTP 206 streaming is active
+    clearPreloadedTracks();
+    if (nextId && nextId !== curId) {
+      const nextTrackObj = state.trackMap.get(nextId);
+      if (nextTrackObj) await getFullCoverUrl(nextTrackObj);
+    }
+    return;
   }
+
+  // Fallback when SW is unavailable (e.g. HTTP LAN IP): keep only 1 next Blob URL (<=20MB)
+  if (!nextId || nextId === curId) {
+    clearPreloadedTracks();
+    return;
+  }
+  clearPreloadedTracks([nextId]);
+  const nextTrackObj = state.trackMap.get(nextId);
+  if (!nextTrackObj) return;
+  const coverUrl = await getFullCoverUrl(nextTrackObj);
+  if (state.preloadedTracks.has(nextId)) return;
+  if ((nextTrackObj.fileSize || 0) > 20 * 1024 * 1024) return;
+
+  const blob = await getTrackAudioBlob(nextId).catch(() => null);
+  if (!blob || state.preloadedTracks.has(nextId)) return;
+  const nowNext = state.queue[(state.queueIndex + 1) % state.queue.length];
+  if (nextId !== nowNext) return;
+
+  state.preloadedTracks.set(nextId, {
+    objectUrl: URL.createObjectURL(blob),
+    coverUrl
+  });
 }
 
 function scheduleTrackPersist(track, startAt, shouldCountPlay) {
@@ -1328,7 +1340,6 @@ function syncForegroundTrackUI() {
   if (!track) return;
   document.documentElement.style.setProperty('--track-accent', track.accentColor || '#ff3b8d');
   updateNowPlayingMeta(track);
-  renderLyricsView(track);
   renderTrackListsHighlight();
   if ($('#queue-dialog').open) renderQueueSheet();
 }
@@ -1379,7 +1390,8 @@ async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
     engine.unlock();
   }
 
-  // Synchronously warm SW 3-track RAM cache (cur + next + prev) in 0ms before screen can lock
+  // Synchronously record track start position in localStorage & warm SW 2-track RAM cache
+  saveQuickPosition(track.id, startAt);
   warmSwAdjacentNow();
 
   // Defer IndexedDB writes (batched into 1 tx after 1.2s) so SQLite never stalls audio loading
@@ -1392,7 +1404,6 @@ async function playAtQueueIndex(index, { autoPlay = true, startAt = 0 } = {}) {
     state.bgPendingUiSync = false;
     document.documentElement.style.setProperty('--track-accent', track.accentColor || '#ff3b8d');
     updateNowPlayingMeta(track, cachedCover ?? undefined);
-    renderLyricsView(track);
     renderTrackListsHighlight();
     if ($('#queue-dialog').open) renderQueueSheet();
   }
@@ -1451,6 +1462,8 @@ async function prevTrack({ force = false } = {}) {
   if (!state.queue.length) return;
   if (!force && engine.currentTime > 3) {
     engine.seek(0);
+    const cur = getCurrentTrack();
+    if (cur) saveQuickPosition(cur.id, 0);
     return;
   }
   let prevIdx = state.queueIndex - 1;
@@ -1484,6 +1497,7 @@ function toggleShuffle() {
 function cycleRepeat() {
   const order = ['off', 'all', 'one'];
   state.repeat = order[(order.indexOf(state.repeat) + 1) % order.length];
+  engine.setNativeLoop(state.repeat === 'one');
   setSetting('repeat', state.repeat).catch(() => {});
   updateTransportButtons();
   const labels = { off: 'Lặp lại: Tắt', all: 'Lặp lại: Toàn bộ danh sách', one: 'Lặp lại: 1 bài' };
@@ -1501,6 +1515,7 @@ function switchTab(tabName) {
   const prevTab = state.activeTab;
   state.activeTab = tabName;
   state.detailContext = null;
+  closeMiniQuickTray();
 
   // Release any large downloaded Blob from RAM once the user leaves the Download tab
   if (prevTab === 'download' && tabName !== 'download' && state.pendingDownloadedFile) {
@@ -1871,10 +1886,49 @@ function renderAllViews() {
   else if (state.activeTab === 'playlists') renderPlaylistsView();
 }
 
+// Mini Player Long-Press Quick Actions Tray (SoundCloud-style unified capsule)
+function openMiniQuickTray({ focusFirst = false } = {}) {
+  const mini = $('#mini-player');
+  const tray = $('#mini-quick-tray');
+  const backdrop = $('#mini-quick-backdrop');
+  if (!mini || mini.hidden || !tray || !backdrop) return;
+  if (mini.classList.contains('is-expanded')) return;
+  updateTransportButtons();
+  tray.hidden = false;
+  tray.setAttribute('aria-hidden', 'false');
+  backdrop.hidden = false;
+  // Force a frame so transition animates smoothly from collapsed state
+  requestAnimationFrame(() => {
+    if (!tray.hidden) mini.classList.add('is-expanded');
+  });
+  if (typeof navigator.vibrate === 'function') {
+    try { navigator.vibrate(12); } catch {}
+  }
+  if (focusFirst) {
+    setTimeout(() => tray.querySelector('.mini-quick-btn')?.focus(), 40);
+  }
+}
+
+function closeMiniQuickTray({ restoreFocus = false } = {}) {
+  const mini = $('#mini-player');
+  const tray = $('#mini-quick-tray');
+  const backdrop = $('#mini-quick-backdrop');
+  if (!mini || !tray || !backdrop) return;
+  if (!mini.classList.contains('is-expanded') && tray.hidden) return;
+  mini.classList.remove('is-expanded');
+  tray.setAttribute('aria-hidden', 'true');
+  tray.hidden = true;
+  backdrop.hidden = true;
+  if (restoreFocus) {
+    $('#btn-expand-player')?.focus();
+  }
+}
+
 // Now Playing & Mini Player UI Updates
 function updateNowPlayingMeta(track, fullCoverUrl = undefined) {
   const mini = $('#mini-player');
   if (!track) {
+    closeMiniQuickTray();
     mini.hidden = true;
     document.body.classList.remove('has-mini-player');
     return;
@@ -1918,13 +1972,20 @@ function updateNowPlayingMeta(track, fullCoverUrl = undefined) {
   const favBtn = $('#btn-np-fav');
   favBtn.setAttribute('aria-pressed', track.isFavorite ? 'true' : 'false');
   favBtn.setAttribute('aria-label', track.isFavorite ? 'Bỏ yêu thích bài hát' : 'Yêu thích bài hát');
+  const miniFavBtn = $('#btn-mini-fav');
+  if (miniFavBtn) {
+    miniFavBtn.setAttribute('aria-pressed', track.isFavorite ? 'true' : 'false');
+    miniFavBtn.setAttribute('aria-label', track.isFavorite ? 'Bỏ yêu thích bài hát' : 'Yêu thích bài hát');
+  }
   updateNowPlayingBadges();
 }
 
 function updatePlayStateUI() {
+  if (document.hidden) return;
   const playing = engine.isPlaying;
   $('#mini-play-icon').innerHTML = playing ? ICON_PAUSE : ICON_PLAY;
   $('#np-play-icon').innerHTML = playing ? ICON_PAUSE : ICON_PLAY;
+  $('#btn-mini-play')?.setAttribute('aria-label', playing ? 'Tạm dừng' : 'Phát nhạc');
   $('#btn-play-pause').setAttribute('aria-label', playing ? 'Tạm dừng' : 'Phát nhạc');
   $('#now-playing-dialog').classList.toggle('is-playing', playing);
   renderTrackListsHighlight();
@@ -1933,12 +1994,21 @@ function updatePlayStateUI() {
 function updateTransportButtons() {
   const shuf = $('#btn-shuffle');
   shuf.setAttribute('aria-pressed', state.shuffle ? 'true' : 'false');
+  $('#btn-mini-shuffle')?.setAttribute('aria-pressed', state.shuffle ? 'true' : 'false');
 
   const rep = $('#btn-repeat');
   rep.setAttribute('aria-pressed', state.repeat !== 'off' ? 'true' : 'false');
   const repLabels = { off: 'Chế độ lặp lại: Tắt', all: 'Chế độ lặp lại: Tất cả', one: 'Chế độ lặp lại: 1 bài' };
   rep.setAttribute('aria-label', repLabels[state.repeat]);
   $('#repeat-one-badge').hidden = state.repeat !== 'one';
+
+  const miniRep = $('#btn-mini-repeat');
+  if (miniRep) {
+    miniRep.setAttribute('aria-pressed', state.repeat !== 'off' ? 'true' : 'false');
+    miniRep.setAttribute('aria-label', repLabels[state.repeat]);
+  }
+  const miniRepBadge = $('#mini-repeat-one-badge');
+  if (miniRepBadge) miniRepBadge.hidden = state.repeat !== 'one';
 }
 
 // Cached hot-path DOM refs (avoid repeated querySelector on 4Hz timeupdate)
@@ -1954,11 +2024,12 @@ function updateTimeUI(currentTime, duration, force = false) {
   const dur = Number.isFinite(duration) && duration > 0 ? duration : 0;
   const cur = Math.min(dur || currentTime, Math.max(0, currentTime || 0));
 
-  // Throttled save of playback position (runs even while screen is locked)
+  // Throttled synchronous position save via localStorage (zero IndexedDB write locks in background!)
   const now = Date.now();
   if (now - state.lastPositionSaveAt > 5000 && cur > 1) {
     state.lastPositionSaveAt = now;
-    setSetting('lastPosition', cur).catch(() => {});
+    const curTrack = getCurrentTrack();
+    if (curTrack) saveQuickPosition(curTrack.id, cur);
   }
 
   // Skip visual DOM work while page is hidden (saves CPU & battery in background playback)
@@ -1995,10 +2066,6 @@ function updateTimeUI(currentTime, duration, force = false) {
     seek.value = dur > 0 ? cur : 0;
     syncRangeSlider(seek);
   }
-
-  if (state.npMode === 'lyrics') {
-    updateActiveLyricLine(cur);
-  }
 }
 
 function updateNowPlayingBadges() {
@@ -2030,87 +2097,6 @@ function updateNowPlayingBadges() {
   state.lastBadgesHtml = html;
   box.hidden = !badges.length;
   box.innerHTML = html;
-}
-
-// Synced Karaoke Lyrics
-function renderLyricsView(track) {
-  const container = $('#lyrics-scroll');
-  state.parsedLyrics = parseLyrics(track?.lyrics || '');
-  state.lyricNodes = [];
-  state.activeLyricIndex = -1;
-
-  if (!state.parsedLyrics.lines.length) {
-    container.innerHTML = `
-      <div class="lyrics-empty">
-        <p>Bài hát này chưa có lời.</p>
-        <p>Nhấn <strong>Nhập file .LRC</strong> để gắn lời karaoke đồng bộ thời gian, hoặc nhấn <strong>Sửa lời</strong> để dán trực tiếp.</p>
-      </div>
-    `;
-    return;
-  }
-
-  if (state.parsedLyrics.synced) {
-    container.innerHTML = state.parsedLyrics.lines.map((line, i) => `
-      <button type="button" class="lyric-line" data-lyric-index="${i}" data-lyric-time="${line.time}">
-        ${escapeHtml(line.text)}
-      </button>
-    `).join('');
-    state.lyricNodes = Array.from(container.querySelectorAll('.lyric-line'));
-    updateActiveLyricLine(engine.currentTime, true);
-  } else {
-    container.innerHTML = state.parsedLyrics.lines.map((line) => `
-      <p class="lyric-line is-plain">${escapeHtml(line.text)}</p>
-    `).join('');
-  }
-}
-
-function updateActiveLyricLine(currentTime, forceScroll = false) {
-  if (!state.parsedLyrics.synced || !state.parsedLyrics.lines.length) return;
-  const lines = state.parsedLyrics.lines;
-  const target = currentTime + 0.15;
-
-  // Binary search O(log n) for active synced lyric line
-  let lo = 0;
-  let hi = lines.length - 1;
-  let idx = -1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (lines[mid].time <= target) {
-      idx = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  if (idx === state.activeLyricIndex && !forceScroll) return;
-
-  const prevEl = state.lyricNodes[state.activeLyricIndex];
-  if (prevEl) prevEl.classList.remove('is-active');
-
-  state.activeLyricIndex = idx;
-  const activeEl = state.lyricNodes[idx];
-  if (activeEl) {
-    activeEl.classList.add('is-active');
-    const npDialog = hotDom.npDialog || (hotDom.npDialog = $('#now-playing-dialog'));
-    if (state.npMode === 'lyrics' && npDialog.open) {
-      activeEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
-  }
-}
-
-function setNowPlayingMode(mode) {
-  state.npMode = mode === 'lyrics' ? 'lyrics' : 'artwork';
-  for (const btn of $$('[data-np-mode]')) {
-    const active = btn.dataset.npMode === state.npMode;
-    btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-selected', active ? 'true' : 'false');
-  }
-  $('#np-stage-artwork').hidden = state.npMode !== 'artwork';
-  $('#np-stage-lyrics').hidden = state.npMode !== 'lyrics';
-
-  if (state.npMode === 'lyrics') {
-    updateActiveLyricLine(engine.currentTime, true);
-  }
 }
 
 // Equalizer UI
@@ -2339,7 +2325,7 @@ function renderPlaylistPickerList() {
   }).join('');
 }
 
-// Edit Track Metadata & Lyrics Sheet
+// Edit Track Metadata Sheet
 function openEditTrackDialog(trackId) {
   const track = state.trackMap.get(trackId);
   if (!track) return;
@@ -2351,7 +2337,6 @@ function openEditTrackDialog(trackId) {
   $('#edit-artist').value = track.artist || '';
   $('#edit-album').value = track.album || '';
   $('#edit-year').value = track.year || '';
-  $('#edit-lyrics').value = track.lyrics || '';
   $('#edit-track-dialog').showModal();
 }
 
@@ -2371,6 +2356,11 @@ async function toggleFavorite(trackId) {
     const favBtn = $('#btn-np-fav');
     favBtn.setAttribute('aria-pressed', updated.isFavorite ? 'true' : 'false');
     favBtn.setAttribute('aria-label', updated.isFavorite ? 'Bỏ yêu thích bài hát' : 'Yêu thích bài hát');
+    const miniFavBtn = $('#btn-mini-fav');
+    if (miniFavBtn) {
+      miniFavBtn.setAttribute('aria-pressed', updated.isFavorite ? 'true' : 'false');
+      miniFavBtn.setAttribute('aria-label', updated.isFavorite ? 'Bỏ yêu thích bài hát' : 'Yêu thích bài hát');
+    }
   }
 
   state.dirtyViews.playlists = true;
@@ -2446,7 +2436,7 @@ function getSaveDestinationLabel() {
   return `Tệp (iPhone / Share Sheet) • ${folderHint}`;
 }
 
-function syncSavePathUI() {
+function syncSavePathUI({ syncApiInputs = false } = {}) {
   for (const btn of $$('[data-save-mode]')) {
     btn.classList.toggle('is-active', btn.dataset.saveMode === state.saveMode);
   }
@@ -2463,8 +2453,9 @@ function syncSavePathUI() {
       : 'Trên iPhone/Safari, iOS không cho web tự ghi thư mục hệ thống — app sẽ mở bảng "Lưu vào Tệp" kèm tên thư mục gợi ý bên dưới.';
   }
 
+  const hasHandle = Boolean(state.saveFolderHandle?.name);
   const chosenEl = $('#chosen-folder-text');
-  if (state.saveFolderHandle?.name) {
+  if (hasHandle) {
     chosenEl.textContent = `Đã chọn: ${state.saveFolderHandle.name} (ghi trực tiếp)`;
   } else if (!supportsDirPicker) {
     chosenEl.textContent = `iOS/Safari dùng bảng Lưu vào Tệp (gợi ý: ${state.saveFolderLabel || 'AuraMusic'})`;
@@ -2472,16 +2463,173 @@ function syncSavePathUI() {
     chosenEl.textContent = 'Chưa chọn thư mục — nhấn "Chọn đường dẫn" để chọn thư mục lưu';
   }
 
-  $('#btn-pick-folder').textContent = state.saveFolderHandle?.name ? 'Đổi thư mục' : 'Chọn đường dẫn';
-  $('#save-folder-label').value = state.saveFolderLabel || '';
+  $('#btn-pick-folder').textContent = hasHandle ? 'Đổi thư mục' : 'Chọn đường dẫn';
+  const clearFolderBtn = $('#btn-clear-folder');
+  if (clearFolderBtn) clearFolderBtn.hidden = !hasHandle;
+
+  const folderLabelInput = $('#save-folder-label');
+  if (document.activeElement !== folderLabelInput) {
+    folderLabelInput.value = state.saveFolderLabel || '';
+  }
   $('#save-filename-pattern').value = state.saveFilenamePattern || 'artist-title';
-  $('#dl-api-url').value = state.dlApiUrl || '';
-  $('#dl-api-token').value = state.dlApiToken || '';
+  if (syncApiInputs) {
+    $('#dl-api-url').value = state.dlApiUrl || '';
+    $('#dl-api-token').value = state.dlApiToken || '';
+  }
 
   const destEl = $('#dl-dest-text');
   if (destEl) destEl.textContent = getSaveDestinationLabel();
   const banner = $('#dl-api-banner');
   if (banner) banner.hidden = Boolean(state.dlApiUrl && state.dlApiUrl.trim());
+}
+
+function setApiStatusUI(status, message) {
+  const el = $('#dl-api-status');
+  if (!el) return;
+  if (!status || !message) {
+    el.hidden = true;
+    el.textContent = '';
+    el.removeAttribute('data-status');
+    return;
+  }
+  el.hidden = false;
+  el.dataset.status = status;
+  el.textContent = message;
+}
+
+async function testBackendConnection({ url, token, showToastResult = true } = {}) {
+  const rawUrl = String(url ?? $('#dl-api-url').value).trim();
+  const rawToken = String(token ?? $('#dl-api-token').value).trim();
+
+  if (!rawUrl) {
+    setApiStatusUI('warn', 'Chưa nhập URL Backend / Cloudflare Worker');
+    if (showToastResult) showToast('Hãy nhập URL Backend / Cloudflare Worker trước');
+    return { ok: false, status: 'warn' };
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+    if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('Invalid protocol');
+  } catch {
+    const msg = 'Kết nối thất bại: URL không hợp lệ (cần bắt đầu bằng https://)';
+    setApiStatusUI('error', `✕ ${msg}`);
+    if (showToastResult) showToast(msg);
+    return { ok: false, status: 'error' };
+  }
+
+  if (state.isTestingApi) return { ok: false, status: 'checking' };
+  state.isTestingApi = true;
+  const testBtn = $('#btn-test-dl-config');
+  if (testBtn) testBtn.disabled = true;
+  setApiStatusUI('checking', 'Đang kiểm tra kết nối tới máy chủ...');
+
+  const fetchWithTimeout = async (targetUrl, opts = {}, ms = 8000) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ms);
+    try {
+      return await fetch(targetUrl, { ...opts, cache: 'no-store', signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    let resp = await fetchWithTimeout(parsed.toString(), { method: 'GET' });
+    const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+
+    // Case 1: Official Aura Music Cloudflare Worker JSON health response
+    if (resp.ok && ctype.includes('application/json')) {
+      const data = await resp.json().catch(() => null);
+      if (data && data.ok === true) {
+        const modeLabel = data.mode ? ` (${data.mode})` : '';
+        if (data.configured === false) {
+          const msg = `Đã kết nối máy chủ${modeLabel}, nhưng chưa cấu hình UPSTREAM_API_URL trên Cloudflare`;
+          setApiStatusUI('warn', `⚠ ${msg}`);
+          if (showToastResult) showToast(msg, 4200);
+          return { ok: false, status: 'warn' };
+        }
+        if (data.pinProtected) {
+          if (!rawToken) {
+            const msg = `Đã kết nối máy chủ${modeLabel}, nhưng cần nhập Mã bảo vệ / PIN`;
+            setApiStatusUI('warn', `⚠ ${msg}`);
+            if (showToastResult) showToast(msg, 3800);
+            return { ok: false, status: 'warn' };
+          }
+          // Verify PIN via empty POST (Worker checks API_PIN first -> 401 wrong PIN, 400 valid PIN, 0 upstream quota used)
+          const pinResp = await fetchWithTimeout(parsed.toString(), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${rawToken}`
+            },
+            body: '{}'
+          });
+          if (pinResp.status === 401 || pinResp.status === 403) {
+            const msg = 'Kết nối thất bại: Sai mã bảo vệ (API Key / PIN)';
+            setApiStatusUI('error', `✕ ${msg}`);
+            if (showToastResult) showToast(msg, 3800);
+            return { ok: false, status: 'error' };
+          }
+          if (pinResp.status === 400 || pinResp.status === 422 || pinResp.ok) {
+            const msg = `Kết nối thành công${modeLabel} • Mã PIN hợp lệ`;
+            setApiStatusUI('ok', `✓ ${msg}`);
+            if (showToastResult) showToast(msg);
+            return { ok: true, status: 'ok' };
+          }
+          const msg = `Máy chủ báo lỗi khi xác thực (HTTP ${pinResp.status})`;
+          setApiStatusUI('error', `✕ ${msg}`);
+          if (showToastResult) showToast(msg, 3800);
+          return { ok: false, status: 'error' };
+        }
+
+        const msg = `Kết nối thành công${modeLabel} • Sẵn sàng tải nhạc`;
+        setApiStatusUI('ok', `✓ ${msg}`);
+        if (showToastResult) showToast(msg);
+        return { ok: true, status: 'ok' };
+      }
+    }
+
+    // Case 2: Custom POST-only API that rejects GET with 405 -> verify reachability with OPTIONS/HEAD
+    if (resp.status === 405) {
+      resp = await fetchWithTimeout(parsed.toString(), { method: 'OPTIONS' })
+        .catch(() => fetchWithTimeout(parsed.toString(), { method: 'HEAD' }));
+    }
+
+    if (resp.ok || resp.status === 204) {
+      const msg = 'Kết nối thành công tới máy chủ Backend';
+      setApiStatusUI('ok', `✓ ${msg}`);
+      if (showToastResult) showToast(msg);
+      return { ok: true, status: 'ok' };
+    }
+    if (resp.status === 401 || resp.status === 403) {
+      const msg = 'Kết nối thất bại: Sai mã bảo vệ (API Key / PIN) hoặc bị từ chối quyền';
+      setApiStatusUI('error', `✕ ${msg}`);
+      if (showToastResult) showToast(msg, 3800);
+      return { ok: false, status: 'error' };
+    }
+    if (resp.status === 404) {
+      const msg = 'Kết nối thất bại: Không tìm thấy đường dẫn API (404)';
+      setApiStatusUI('error', `✕ ${msg}`);
+      if (showToastResult) showToast(msg, 3800);
+      return { ok: false, status: 'error' };
+    }
+    const msg = `Kết nối thất bại: Máy chủ trả lỗi HTTP ${resp.status}`;
+    setApiStatusUI('error', `✕ ${msg}`);
+    if (showToastResult) showToast(msg, 3800);
+    return { ok: false, status: 'error' };
+  } catch (err) {
+    const isTimeout = err?.name === 'AbortError';
+    const msg = isTimeout
+      ? 'Kết nối thất bại: Hết thời gian chờ (máy chủ không phản hồi)'
+      : 'Kết nối thất bại: Không thể truy cập URL (kiểm tra mạng, HTTPS hoặc CORS)';
+    setApiStatusUI('error', `✕ ${msg}`);
+    if (showToastResult) showToast(msg, 4200);
+    return { ok: false, status: 'error' };
+  } finally {
+    state.isTestingApi = false;
+    if (testBtn) testBtn.disabled = false;
+  }
 }
 
 const DL_FORMAT_META = {
@@ -3062,7 +3210,7 @@ function bindEvents() {
   let miniSwipeBlockClickUntil = 0;
 
   // Horizontal swipe-to-change-track helper (supports iOS touch + desktop drag)
-  const attachTrackSwipe = (surfaceEl, { moveEl, ignoreSelector = null, prevHint = null, nextHint = null, tilt = false, onSwipeEnd = null }) => {
+  const attachTrackSwipe = (surfaceEl, { moveEl, ignoreSelector = null, prevHint = null, nextHint = null, tilt = false, isDisabled = null, onSwipeEnd = null }) => {
     let pointerId = null;
     let startX = 0;
     let startY = 0;
@@ -3113,6 +3261,7 @@ function bindEvents() {
 
     surfaceEl.addEventListener('pointerdown', (e) => {
       if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (isDisabled && isDisabled()) return;
       if (ignoreSelector && e.target.closest(ignoreSelector)) return;
       if (state.queue.length < 1) return;
       pointerId = e.pointerId;
@@ -3125,6 +3274,13 @@ function bindEvents() {
 
     surfaceEl.addEventListener('pointermove', (e) => {
       if (pointerId === null || e.pointerId !== pointerId) return;
+      if (isDisabled && isDisabled()) {
+        pointerId = null;
+        lockedAxis = null;
+        lastDx = 0;
+        resetTransform(false);
+        return;
+      }
       const dx = e.clientX - startX;
       const dy = e.clientY - startY;
 
@@ -3186,13 +3342,115 @@ function bindEvents() {
     surfaceEl.addEventListener('pointercancel', (e) => finishGesture(e, true));
   };
 
-  // Swipe left/right on Mini Player pill to skip Next / Previous track
-  attachTrackSwipe($('#mini-player'), {
+  // Swipe left/right on Mini Player pill to skip Next / Previous track (strictly disabled while quick tray is open)
+  const miniPill = $('#mini-player-pill');
+  const miniEl = $('#mini-player');
+  attachTrackSwipe(miniPill, {
     moveEl: $('#btn-expand-player'),
-    ignoreSelector: '.mini-controls',
+    ignoreSelector: '.mini-controls, .mini-fav-btn',
     prevHint: $('.mini-swipe-hint--prev'),
     nextHint: $('.mini-swipe-hint--next'),
+    isDisabled: () => miniEl.classList.contains('is-expanded'),
     onSwipeEnd: () => { miniSwipeBlockClickUntil = Date.now() + 360; }
+  });
+
+  // Long-press (400ms) or desktop right-click on Mini Player pill to reveal Quick Actions Tray
+  let lpTimer = null;
+  let lpStartX = 0;
+  let lpStartY = 0;
+  let lpPointerId = null;
+
+  const cancelMiniLongPress = () => {
+    if (lpTimer) {
+      clearTimeout(lpTimer);
+      lpTimer = null;
+    }
+    lpPointerId = null;
+  };
+
+  miniPill.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (miniEl.classList.contains('is-expanded')) return;
+    if (!getCurrentTrack()) return;
+    cancelMiniLongPress();
+    lpPointerId = e.pointerId;
+    lpStartX = e.clientX;
+    lpStartY = e.clientY;
+    lpTimer = setTimeout(() => {
+      lpTimer = null;
+      lpPointerId = null;
+      miniSwipeBlockClickUntil = Date.now() + 500;
+      openMiniQuickTray();
+    }, 400);
+  });
+
+  miniPill.addEventListener('pointermove', (e) => {
+    if (lpPointerId === null || e.pointerId !== lpPointerId) return;
+    if (Math.abs(e.clientX - lpStartX) > 10 || Math.abs(e.clientY - lpStartY) > 10) {
+      cancelMiniLongPress();
+    }
+  });
+
+  miniPill.addEventListener('pointerup', cancelMiniLongPress);
+  miniPill.addEventListener('pointercancel', cancelMiniLongPress);
+  miniPill.addEventListener('contextmenu', (e) => {
+    if (!getCurrentTrack()) return;
+    e.preventDefault();
+    cancelMiniLongPress();
+    openMiniQuickTray();
+  });
+
+  $('#mini-quick-backdrop').addEventListener('click', () => closeMiniQuickTray());
+
+  // Roving tabindex fallback for #mini-quick-tray toolbar when native focusgroup is unsupported (Modern Web Guidance)
+  const miniQuickTray = $('#mini-quick-tray');
+  const miniQuickItems = Array.from(miniQuickTray.querySelectorAll('.mini-quick-btn'));
+  if (!('focusGroup' in HTMLElement.prototype) && miniQuickItems.length) {
+    miniQuickItems.forEach((b, i) => { b.tabIndex = i ? -1 : 0; });
+    miniQuickTray.addEventListener('focusin', ({ target }) => {
+      if (miniQuickItems.includes(target)) {
+        miniQuickItems.forEach((b) => { b.tabIndex = b === target ? 0 : -1; });
+      }
+    });
+    miniQuickTray.addEventListener('keydown', (e) => {
+      const idx = miniQuickItems.indexOf(document.activeElement);
+      if (idx < 0) return;
+      let nextIdx = -1;
+      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % miniQuickItems.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + miniQuickItems.length) % miniQuickItems.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = miniQuickItems.length - 1;
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        miniQuickItems[nextIdx].focus();
+      }
+    });
+  }
+
+  miniQuickTray.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-mini-action]');
+    if (!btn) return;
+    const action = btn.dataset.miniAction;
+    const cur = getCurrentTrack();
+    if (!cur) {
+      closeMiniQuickTray();
+      return;
+    }
+    if (action === 'shuffle') {
+      toggleShuffle();
+    } else if (action === 'repeat') {
+      cycleRepeat();
+    } else if (action === 'queue') {
+      closeMiniQuickTray();
+      renderQueueSheet();
+      $('#queue-dialog').showModal();
+    } else if (action === 'playlist') {
+      closeMiniQuickTray();
+      openPlaylistPicker(cur.id);
+    } else if (action === 'more') {
+      closeMiniQuickTray();
+      openTrackMenu(cur.id);
+    }
   });
 
   // Swipe left/right on full-screen Album Art to skip Next / Previous track
@@ -3206,11 +3464,20 @@ function bindEvents() {
       e.preventDefault();
       return;
     }
+    if (miniEl.classList.contains('is-expanded')) {
+      closeMiniQuickTray();
+      return;
+    }
     if (!getCurrentTrack()) return;
     document.body.classList.add('np-open');
     npDialog.showModal();
     updateTimeUI(engine.currentTime, engine.duration, true);
-    if (state.npMode === 'lyrics') updateActiveLyricLine(engine.currentTime, true);
+  });
+  $('#btn-expand-player').addEventListener('keydown', (e) => {
+    if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+      e.preventDefault();
+      openMiniQuickTray({ focusFirst: true });
+    }
   });
   $('#btn-np-close').addEventListener('click', () => npDialog.close());
   npDialog.addEventListener('close', () => {
@@ -3221,7 +3488,7 @@ function bindEvents() {
   let touchStartY = 0;
   let touchStartX = 0;
   npDialog.addEventListener('touchstart', (e) => {
-    if (e.target.closest('.lyrics-scroll') || e.target.closest('input[type="range"]')) return;
+    if (e.target.closest('input[type="range"]')) return;
     touchStartY = e.touches[0].clientY;
     touchStartX = e.touches[0].clientX;
   }, { passive: true });
@@ -3235,7 +3502,12 @@ function bindEvents() {
     }
   }, { passive: true });
 
-  $('#btn-mini-play').addEventListener('click', () => {
+  $('#btn-mini-prev').addEventListener('click', (e) => {
+    if (Date.now() < miniSwipeBlockClickUntil) { e.preventDefault(); return; }
+    prevTrack();
+  });
+  $('#btn-mini-play').addEventListener('click', (e) => {
+    if (Date.now() < miniSwipeBlockClickUntil) { e.preventDefault(); return; }
     const willPlay = !engine.isPlaying;
     if (willPlay) {
       ensureSavedDspActive();
@@ -3244,12 +3516,17 @@ function bindEvents() {
     engine.togglePlay();
     if (willPlay) preloadAdjacentTracks().catch(() => {});
   });
-  $('#btn-mini-next').addEventListener('click', () => nextTrack(false));
+  $('#btn-mini-next').addEventListener('click', (e) => {
+    if (Date.now() < miniSwipeBlockClickUntil) { e.preventDefault(); return; }
+    nextTrack(false);
+  });
+  $('#btn-mini-fav').addEventListener('click', (e) => {
+    if (Date.now() < miniSwipeBlockClickUntil) { e.preventDefault(); return; }
+    const cur = getCurrentTrack();
+    if (cur) toggleFavorite(cur.id);
+  });
 
   // Now Playing Controls
-  for (const btn of $$('[data-np-mode]')) {
-    btn.addEventListener('click', () => setNowPlayingMode(btn.dataset.npMode));
-  }
   $('#btn-np-more').addEventListener('click', () => {
     const cur = getCurrentTrack();
     if (cur) openTrackMenu(cur.id);
@@ -3268,10 +3545,15 @@ function bindEvents() {
     engine.togglePlay();
     if (willPlay) preloadAdjacentTracks().catch(() => {});
   });
+  const seekByAndSave = (delta) => {
+    engine.seekBy(delta);
+    const cur = getCurrentTrack();
+    if (cur) saveQuickPosition(cur.id, engine.currentTime);
+  };
   $('#btn-next').addEventListener('click', () => nextTrack(false));
   $('#btn-prev').addEventListener('click', () => prevTrack());
-  $('#btn-back-15').addEventListener('click', () => engine.seekBy(-15));
-  $('#btn-fwd-15').addEventListener('click', () => engine.seekBy(15));
+  $('#btn-back-15').addEventListener('click', () => seekByAndSave(-15));
+  $('#btn-fwd-15').addEventListener('click', () => seekByAndSave(15));
   $('#btn-shuffle').addEventListener('click', toggleShuffle);
   $('#btn-repeat').addEventListener('click', cycleRepeat);
 
@@ -3288,7 +3570,10 @@ function bindEvents() {
   const commitSeek = () => {
     if (!state.isSeeking) return;
     state.isSeeking = false;
-    engine.seek(Number(seekSlider.value));
+    const targetPos = Number(seekSlider.value);
+    engine.seek(targetPos);
+    const curTrack = getCurrentTrack();
+    if (curTrack) saveQuickPosition(curTrack.id, targetPos);
   };
   seekSlider.addEventListener('change', commitSeek);
   seekSlider.addEventListener('pointerup', commitSeek);
@@ -3320,42 +3605,6 @@ function bindEvents() {
     engine.setVolume(v);
     updateVolUI(v);
     setSetting('volume', v).catch(() => {});
-  });
-
-  // Synced Lyrics click-to-seek & LRC import
-  $('#lyrics-scroll').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-lyric-time]');
-    if (!btn) return;
-    const t = Number(btn.dataset.lyricTime);
-    if (Number.isFinite(t)) {
-      engine.seek(t);
-      if (!engine.isPlaying) engine.play();
-    }
-  });
-  $('#btn-import-lrc').addEventListener('click', () => {
-    const cur = getCurrentTrack();
-    if (!cur) return;
-    state.lrcTargetTrackId = cur.id;
-    $('#lrc-input').value = '';
-    $('#lrc-input').click();
-  });
-  $('#btn-edit-lyrics').addEventListener('click', () => {
-    const cur = getCurrentTrack();
-    if (cur) openEditTrackDialog(cur.id);
-  });
-  $('#lrc-input').addEventListener('change', async (e) => {
-    const file = e.target.files?.[0];
-    if (!file || !state.lrcTargetTrackId) return;
-    const text = await file.text();
-    const updated = await updateTrackMeta(state.lrcTargetTrackId, { lyrics: text });
-    if (updated) {
-      state.trackMap.set(updated.id, updated);
-      const idx = state.tracks.findIndex((t) => t.id === updated.id);
-      if (idx >= 0) state.tracks[idx] = updated;
-      const cur = getCurrentTrack();
-      if (cur && cur.id === updated.id) renderLyricsView(updated);
-      showToast('Đã nhập lời bài hát thành công!');
-    }
   });
 
   // Dock Sheets
@@ -3772,10 +4021,6 @@ function bindEvents() {
       await exportTrackToFile(tid);
     } else if (action === 'edit-meta') {
       openEditTrackDialog(tid);
-    } else if (action === 'import-lrc') {
-      state.lrcTargetTrackId = tid;
-      $('#lrc-input').value = '';
-      $('#lrc-input').click();
     } else if (action === 'delete') {
       const track = state.trackMap.get(tid);
       if (!track) return;
@@ -3852,8 +4097,7 @@ function bindEvents() {
       title: $('#edit-title').value.trim() || 'Bài hát chưa đặt tên',
       artist: $('#edit-artist').value.trim() || 'Nghệ sĩ chưa rõ',
       album: $('#edit-album').value.trim() || 'Thư viện cá nhân',
-      year: $('#edit-year').value.trim(),
-      lyrics: $('#edit-lyrics').value
+      year: $('#edit-year').value.trim()
     };
     if (state.editCoverDraft === null) {
       patch.hasCover = false;
@@ -3878,7 +4122,6 @@ function bindEvents() {
         document.documentElement.style.setProperty('--track-accent', updated.accentColor || '#ff3b8d');
         const fullUrl = await getFullCoverUrl(updated);
         updateNowPlayingMeta(updated, fullUrl);
-        renderLyricsView(updated);
         engine.setArtwork(updated, fullUrl);
       }
       showToast('Đã lưu thông tin bài hát');
@@ -3904,22 +4147,49 @@ function bindEvents() {
     });
   }
 
-  $('#btn-pick-folder').addEventListener('click', async () => {
+  const pickFolderBtn = $('#btn-pick-folder');
+  pickFolderBtn.addEventListener('click', async () => {
     if (typeof window.showDirectoryPicker === 'function') {
+      if (state.isPickingFolder) return;
+      state.isPickingFolder = true;
+      pickFolderBtn.disabled = true;
       try {
-        const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+        // Call showDirectoryPicker synchronously inside click handler (preserves transient user activation)
+        // Use a safe well-known startIn ('music') without sticky picker id so re-picking never hits stale/blocked handles.
+        const handle = await window.showDirectoryPicker({ mode: 'readwrite', startIn: 'music' });
+        if (!handle) return;
         state.saveFolderHandle = handle;
         state.saveMode = 'custom-folder';
         state.saveFolderLabel = handle.name;
-        await Promise.all([
-          setSetting('saveFolderHandle', handle).catch(() => {}),
-          setSetting('saveMode', 'custom-folder').catch(() => {}),
-          setSetting('saveFolderLabel', handle.name).catch(() => {})
-        ]);
         syncSavePathUI();
         showToast(`Đã chọn thư mục lưu: ${handle.name}`);
+        // Persist mode & label in 1 tx; persist handle separately so structured-clone quirks never block settings
+        setSettings([
+          ['saveMode', 'custom-folder'],
+          ['saveFolderLabel', handle.name]
+        ]).catch(() => {});
+        setSetting('saveFolderHandle', handle).catch(() => {});
       } catch (err) {
-        if (err?.name !== 'AbortError') showToast('Không thể chọn thư mục trên trình duyệt này');
+        const name = err?.name || '';
+        const rawMsg = String(err?.message || '');
+        if (name === 'AbortError') {
+          // User closed dialog (or Windows maximized-dialog quirk) — no error toast needed
+        } else if (name === 'SecurityError' || /system files|sensitive|blocked/i.test(rawMsg)) {
+          showToast('Trình duyệt chặn thư mục hệ thống (Desktop/Downloads/ổ C) — hãy tạo hoặc chọn thư mục con', 4800);
+        } else if (name === 'NotAllowedError' && /already active/i.test(rawMsg)) {
+          showToast('Hộp thoại chọn thư mục đang bị kẹt ở trình duyệt — hãy tải lại trang (F5) rồi thử lại', 4500);
+        } else if (name === 'NotAllowedError') {
+          showToast('Trình duyệt chưa cấp quyền ghi thư mục này — hãy chọn thư mục khác', 4200);
+        } else {
+          console.warn('Directory picker error:', name, rawMsg);
+          showToast(`Không thể chọn thư mục (${name || 'lỗi trình duyệt'})`, 4000);
+        }
+      } finally {
+        // Brief settle delay lets Windows native modal fully release before allowing a second click
+        setTimeout(() => {
+          state.isPickingFolder = false;
+          pickFolderBtn.disabled = false;
+        }, 180);
       }
     } else {
       state.saveMode = 'files-share';
@@ -3928,6 +4198,19 @@ function bindEvents() {
       $('#save-folder-label').focus();
       showToast('iPhone dùng bảng "Lưu vào Tệp" — hãy nhập tên thư mục gợi ý bên dưới');
     }
+  });
+
+  $('#btn-clear-folder').addEventListener('click', () => {
+    state.saveFolderHandle = null;
+    if (state.saveMode === 'custom-folder') {
+      state.saveMode = isIOSDevice() ? 'files-share' : 'browser-downloads';
+    }
+    syncSavePathUI();
+    setSettings([
+      ['saveFolderHandle', null],
+      ['saveMode', state.saveMode]
+    ]).catch(() => {});
+    showToast('Đã bỏ chọn thư mục lưu trực tiếp');
   });
 
   $('#save-folder-label').addEventListener('change', (e) => {
@@ -3942,30 +4225,33 @@ function bindEvents() {
     showToast('Đã cập nhật định dạng tên tệp');
   });
 
+  const clearStaleApiStatus = () => setApiStatusUI(null, '');
+  $('#dl-api-url').addEventListener('input', clearStaleApiStatus);
+  $('#dl-api-token').addEventListener('input', clearStaleApiStatus);
+
   $('#btn-save-dl-config').addEventListener('click', async () => {
     state.dlApiUrl = $('#dl-api-url').value.trim();
     state.dlApiToken = $('#dl-api-token').value.trim();
-    await Promise.all([
-      setSetting('dlApiUrl', state.dlApiUrl),
-      setSetting('dlApiToken', state.dlApiToken)
+    await setSettings([
+      ['dlApiUrl', state.dlApiUrl],
+      ['dlApiToken', state.dlApiToken]
     ]);
-    syncSavePathUI();
-    showToast(state.dlApiUrl ? 'Đã lưu cấu hình URL tải nhạc' : 'Đã xóa cấu hình URL tải nhạc');
-  });
-
-  $('#btn-test-dl-config').addEventListener('click', async () => {
-    const url = $('#dl-api-url').value.trim();
-    if (!url) {
-      showToast('Hãy nhập URL Backend / Cloudflare Worker trước');
+    syncSavePathUI({ syncApiInputs: true });
+    if (!state.dlApiUrl) {
+      setApiStatusUI(null, '');
+      showToast('Đã xóa cấu hình URL tải nhạc');
       return;
     }
-    showToast('Đang kiểm tra kết nối API...');
-    try {
-      const resp = await fetch(url, { method: 'OPTIONS' }).catch(() => fetch(url, { method: 'HEAD' }));
-      showToast(resp ? `Máy chủ phản hồi (HTTP ${resp.status})` : 'Không thể kết nối tới URL này');
-    } catch {
-      showToast('Không thể kết nối tới URL này (kiểm tra HTTPS & CORS)');
-    }
+    showToast('Đã lưu cấu hình — đang kiểm tra kết nối...');
+    await testBackendConnection({
+      url: state.dlApiUrl,
+      token: state.dlApiToken,
+      showToastResult: true
+    });
+  });
+
+  $('#btn-test-dl-config').addEventListener('click', () => {
+    testBackendConnection({ showToastResult: true });
   });
 
   // Download Tab Events
@@ -4156,6 +4442,7 @@ function bindEvents() {
     if (ok) {
       engine.pause();
       await clearAllTracks();
+      try { localStorage.removeItem(QUICK_POS_KEY); } catch {}
       state.coverCache.clear();
       evictSwAudioCache(null);
       clearPreloadedTracks();
@@ -4170,21 +4457,79 @@ function bindEvents() {
 
   // Audio Engine Events
   let swIdleEvictTimer = null;
+
+  async function recoverCurrentPlayback({ reason = 'error', resumeAt = 0, shouldPlay = true } = {}) {
+    const cur = getCurrentTrack();
+    if (!cur) return false;
+    const isSwSrc = Boolean(engine.currentSourceUrl && engine.currentSourceUrl.includes('/offline-audio/'));
+    const safeResume = Math.max(0, Number(resumeAt) || engine.lastGoodTime || 0);
+
+    // Prevent recovery loops on a genuinely unsupported/corrupted file
+    const startToken = engine._loadToken;
+    const key = `${cur.id}:${startToken}`;
+    if (state.lastRecoveryKey === key) return false;
+    state.lastRecoveryKey = key;
+
+    if (isSwSrc) {
+      const cachedCover = state.coverCache.get(cur.id) || engine.artworkUrl || null;
+      const pre = state.preloadedTracks.get(cur.id);
+      if (pre?.objectUrl) {
+        state.preloadedTracks.delete(cur.id);
+        await engine.loadTrackUrl(cur, pre.objectUrl, {
+          autoPlay: shouldPlay,
+          startAt: safeResume,
+          artworkUrl: pre.coverUrl || cachedCover,
+          isBlob: true
+        });
+        setTimeout(probeSwAudioSupport, 3000);
+        return true;
+      }
+      const blob = await getTrackAudioBlob(cur.id).catch(() => null);
+      if (blob && getCurrentTrack()?.id === cur.id && engine._loadToken === startToken) {
+        await engine.loadTrack(cur, blob, {
+          autoPlay: shouldPlay,
+          startAt: safeResume,
+          artworkUrl: cachedCover
+        });
+        // Re-probe SW in background rather than permanently disabling SW streaming
+        setTimeout(probeSwAudioSupport, 3000);
+        return true;
+      }
+    } else if (reason === 'stall' && shouldPlay) {
+      try {
+        if (safeResume > 0) engine.audio.currentTime = safeResume;
+        await engine.play();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
   engine.addEventListener('play', () => {
     if (swIdleEvictTimer) {
       clearTimeout(swIdleEvictTimer);
       swIdleEvictTimer = null;
     }
     ensureSavedDspActive();
+    startSwKeepalive();
     updatePlayStateUI();
   });
   engine.addEventListener('play-blocked', () => {
+    stopSwKeepalive();
     updatePlayStateUI();
     showToast('Chạm nút Phát để bắt đầu nghe');
   });
   engine.addEventListener('pause', () => {
+    stopSwKeepalive();
     updatePlayStateUI();
-    if (engine.currentTime > 0) setSetting('lastPosition', engine.currentTime).catch(() => {});
+    const curTrack = getCurrentTrack();
+    const pos = Math.max(0, engine.currentTime || 0);
+    if (curTrack) {
+      saveQuickPosition(curTrack.id, pos);
+      setSetting('lastPosition', pos).catch(() => {});
+    }
     // Only evict SW cache if paused while foregrounded for 5 minutes (keeps paused track warm for Lock Screen Play!)
     if (swIdleEvictTimer) clearTimeout(swIdleEvictTimer);
     swIdleEvictTimer = setTimeout(() => {
@@ -4212,56 +4557,72 @@ function bindEvents() {
     syncSleepTimerUI(true);
     showToast('Hẹn giờ tắt nhạc đã kích hoạt — Chúc bạn ngủ ngon!');
   });
-  engine.addEventListener('error', async () => {
-    // Graceful fallback to Blob URL if SW offline-audio stream fails (synchronous first if preloaded!)
-    const cur = getCurrentTrack();
-    if (cur && engine.currentSourceUrl && engine.currentSourceUrl.includes('/offline-audio/')) {
-      state.swAudioReady = false;
-      const pre = state.preloadedTracks.get(cur.id);
-      if (pre?.objectUrl) {
-        state.preloadedTracks.delete(cur.id);
-        await engine.loadTrackUrl(cur, pre.objectUrl, {
-          autoPlay: true,
-          artworkUrl: pre.coverUrl || state.coverCache.get(cur.id) || null,
-          isBlob: true
-        });
-        return;
-      }
-      const blob = await getTrackAudioBlob(cur.id).catch(() => null);
-      if (blob && getCurrentTrack()?.id === cur.id) {
-        const coverUrl = await getFullCoverUrl(cur);
-        await engine.loadTrack(cur, blob, { autoPlay: true, artworkUrl: coverUrl });
-        return;
-      }
-    }
-    if (!document.hidden) {
+  engine.addEventListener('stall-recover', async (e) => {
+    await recoverCurrentPlayback({
+      reason: 'stall',
+      resumeAt: e.detail?.currentTime || 0,
+      shouldPlay: true
+    });
+  });
+  engine.addEventListener('error', async (e) => {
+    const recovered = await recoverCurrentPlayback({
+      reason: 'error',
+      resumeAt: e.detail?.currentTime || 0,
+      shouldPlay: Boolean(e.detail?.wasPlaying)
+    });
+    if (!recovered && !document.hidden) {
       showToast('Không thể phát định dạng tệp âm thanh này trên trình duyệt hiện tại');
     }
   });
 
   // Save position on exit
   window.addEventListener('pagehide', () => {
-    if (engine.currentTime > 0) {
-      setSetting('lastPosition', engine.currentTime).catch(() => {});
+    stopSwKeepalive();
+    const curTrack = getCurrentTrack();
+    const pos = engine.currentTime || engine.lastGoodTime || 0;
+    if (pos > 0) {
+      if (curTrack) saveQuickPosition(curTrack.id, pos);
+      setSetting('lastPosition', pos).catch(() => {});
     }
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) {
-      if (state.bgPendingUiSync) {
-        state.bgPendingUiSync = false;
-        syncForegroundTrackUI();
+    if (document.hidden) {
+      const curTrack = getCurrentTrack();
+      if (curTrack && engine.currentTime > 0) {
+        saveQuickPosition(curTrack.id, engine.currentTime);
       }
-      if (getCurrentTrack()) {
-        updatePlayStateUI();
-        updateTimeUI(engine.currentTime, engine.duration, true);
+      // Trim cached full-size covers to active + next track while backgrounded to save iOS RAM
+      const curId = state.queue[state.queueIndex] || null;
+      const nextId = state.queue.length >= 2
+        ? state.queue[(state.queueIndex + 1) % state.queue.length]
+        : null;
+      for (const id of Array.from(state.coverCache.keys())) {
+        if (id !== curId && id !== nextId) state.coverCache.delete(id);
       }
-      syncSleepTimerUI(true);
+      return;
     }
+    if (state.bgPendingUiSync) {
+      state.bgPendingUiSync = false;
+      syncForegroundTrackUI();
+    }
+    if (getCurrentTrack()) {
+      updatePlayStateUI();
+      updateTimeUI(engine.currentTime, engine.duration, true);
+    }
+    if (engine.isPlaying && !state.swAudioReady) {
+      probeSwAudioSupport();
+    }
+    syncSleepTimerUI(true);
   });
 
   // Desktop Keyboard Shortcuts
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && $('#mini-player')?.classList.contains('is-expanded')) {
+      e.preventDefault();
+      closeMiniQuickTray({ restoreFocus: true });
+      return;
+    }
     if (e.target.closest('input, textarea, select')) return;
     if (!getCurrentTrack()) return;
 
@@ -4271,24 +4632,17 @@ function bindEvents() {
     } else if (e.code === 'ArrowRight') {
       e.preventDefault();
       if (e.shiftKey) nextTrack(false);
-      else engine.seekBy(5);
+      else seekByAndSave(5);
     } else if (e.code === 'ArrowLeft') {
       e.preventDefault();
       if (e.shiftKey) prevTrack();
-      else engine.seekBy(-5);
+      else seekByAndSave(-5);
     } else if (e.code === 'KeyM') {
       $('#btn-mute').click();
     } else if (e.code === 'KeyS') {
       toggleShuffle();
     } else if (e.code === 'KeyR') {
       cycleRepeat();
-    } else if (e.code === 'KeyL') {
-      if (!$('#now-playing-dialog').open) {
-        document.body.classList.add('np-open');
-        $('#now-playing-dialog').showModal();
-      }
-      setNowPlayingMode('lyrics');
-      updateTimeUI(engine.currentTime, engine.duration, true);
     }
   });
 }
@@ -4328,6 +4682,7 @@ async function init() {
   applyTheme(savedTheme);
   state.shuffle = Boolean(savedShuffle);
   state.repeat = ['off', 'all', 'one'].includes(savedRepeat) ? savedRepeat : 'off';
+  engine.setNativeLoop(state.repeat === 'one');
   state.saveMode = savedSaveMode || (isIOSDevice() ? 'files-share' : 'browser-downloads');
   state.saveFolderHandle = savedFolderHandle || null;
   state.saveFolderLabel = savedFolderLabel || 'AuraMusic';
@@ -4362,7 +4717,7 @@ async function init() {
   syncSleepTimerUI();
   updateTransportButtons();
   syncVolumeUI();
-  syncSavePathUI();
+  syncSavePathUI({ syncApiInputs: true });
   syncDlFormatUI();
 
   applyLibraryData(dbTracks, playlists);
@@ -4379,7 +4734,9 @@ async function init() {
     state.originalQueue = [...q];
     state.queue = [...q];
     state.queueIndex = idx;
-    await playAtQueueIndex(idx, { autoPlay: false, startAt: Number(lastPosition) || 0 });
+    const quickPos = readQuickPosition(lastTrackId);
+    const restoredPos = quickPos !== null ? quickPos : (Number(lastPosition) || 0);
+    await playAtQueueIndex(idx, { autoPlay: false, startAt: restoredPos });
   }
 
   // Request persistent storage so iOS Safari / Chrome won't auto-evict offline music under pressure

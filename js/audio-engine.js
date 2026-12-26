@@ -52,6 +52,13 @@ export class AudioEngine extends EventTarget {
     this._switchTimer = null;
     this._loadToken = 0;
     this._preEndToken = -1;
+    this._preEndTimer = null;
+    this._stallTimer = null;
+    this._stallSnapTime = -1;
+    this._stallRetries = 0;
+    this._lastGoodTime = 0;
+    this._nativeLoopRequested = false;
+    this._ctxResumeTimer = null;
     this._msBound = false;
     this._msStabilizedToken = -1;
     this._msStabilizeTimer = null;
@@ -78,8 +85,11 @@ export class AudioEngine extends EventTarget {
 
     // Keep audio session & Lock Screen controls alive across lock/unlock & foreground transitions
     document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        this._clearPreEndTimer();
+      }
       if (this.audioCtx && (this.audioCtx.state === 'suspended' || this.audioCtx.state === 'interrupted') && !this.audio.paused) {
-        this.audioCtx.resume().catch(() => {});
+        this._scheduleCtxResume(0);
       }
       if (document.hidden && this._msPendingRebind) {
         // Never leave MediaSession handlers cleared if screen locks during a 2-step flush
@@ -218,6 +228,113 @@ export class AudioEngine extends EventTarget {
     }
   }
 
+  _clearPreEndTimer() {
+    if (this._preEndTimer) {
+      clearTimeout(this._preEndTimer);
+      this._preEndTimer = null;
+    }
+  }
+
+  _clearStallWatchdog() {
+    if (this._stallTimer) {
+      clearTimeout(this._stallTimer);
+      this._stallTimer = null;
+    }
+    this._stallSnapTime = -1;
+  }
+
+  _clearCtxResumeTimer() {
+    if (this._ctxResumeTimer) {
+      clearTimeout(this._ctxResumeTimer);
+      this._ctxResumeTimer = null;
+    }
+  }
+
+  _scheduleCtxResume(attempt = 0) {
+    this._clearCtxResumeTimer();
+    if (!this.audioCtx || this.audio.paused) return;
+    if (this.audioCtx.state === 'suspended' || this.audioCtx.state === 'interrupted') {
+      this.audioCtx.resume().catch(() => {});
+      if (attempt < 2) {
+        const delay = attempt === 0 ? 400 : 1200;
+        this._ctxResumeTimer = setTimeout(() => {
+          this._ctxResumeTimer = null;
+          this._scheduleCtxResume(attempt + 1);
+        }, delay);
+      }
+    }
+  }
+
+  _syncNativeLoop() {
+    const abActive = this.loopA !== null && this.loopB !== null && this.loopB > this.loopA + 0.3;
+    this.audio.loop = Boolean(
+      this._nativeLoopRequested &&
+      this.sleepTimerMode !== 'end-of-track' &&
+      !abActive
+    );
+  }
+
+  setNativeLoop(enabled) {
+    this._nativeLoopRequested = Boolean(enabled);
+    this._syncNativeLoop();
+  }
+
+  _triggerPreEnd(token) {
+    if (
+      token !== this._loadToken ||
+      this.audio.paused ||
+      !this.currentTrack ||
+      this.audio.loop ||
+      this._preEndToken === this._loadToken
+    ) {
+      return;
+    }
+    this._preEndToken = this._loadToken;
+    this._clearPreEndTimer();
+    if (this.sleepTimerMode === 'end-of-track') {
+      this.clearSleepTimer();
+      this.pause();
+      this._emit('sleeptimer-triggered');
+    } else {
+      this._emit('ended');
+    }
+  }
+
+  _armStallWatchdog(reason) {
+    if (
+      this._stallTimer ||
+      this.audio.paused ||
+      this.audio.ended ||
+      this._switching ||
+      this._unlocking ||
+      !this.currentSourceUrl ||
+      this._stallRetries >= 2
+    ) {
+      return;
+    }
+    const token = this._loadToken;
+    const snapTime = this.audio.currentTime || 0;
+    this._stallSnapTime = snapTime;
+    this._stallTimer = setTimeout(() => {
+      this._stallTimer = null;
+      if (
+        token !== this._loadToken ||
+        this.audio.paused ||
+        this.audio.ended ||
+        this._switching ||
+        this._unlocking
+      ) {
+        return;
+      }
+      const nowTime = this.audio.currentTime || 0;
+      const stuck = Math.abs(nowTime - snapTime) < 0.05;
+      if (!stuck) return;
+      this._stallRetries++;
+      const resumeAt = Math.max(nowTime, this._lastGoodTime || 0);
+      this._emit('stall-recover', { currentTime: resumeAt, attempt: this._stallRetries, reason });
+    }, 4000);
+  }
+
   _clearMediaSessionRebindTimer() {
     if (this._msRebindTimer) {
       clearTimeout(this._msRebindTimer);
@@ -314,7 +431,14 @@ export class AudioEngine extends EventTarget {
     el.addEventListener('playing', () => {
       if (el !== this.audio || this._unlocking) return;
       this._clearSwitching();
+      this._clearStallWatchdog();
+      this._stallRetries = 0;
+      const dur = this.duration;
+      if (this._preEndToken === this._loadToken && (!Number.isFinite(dur) || dur <= 0 || this.audio.currentTime < dur - 2)) {
+        this._preEndToken = -1;
+      }
       this._cancelSuspendAudioCtx();
+      this._scheduleCtxResume(0);
       this._playingStartTime = this.audio.currentTime || 0;
       this._playingAtMs = Date.now();
       // First MediaSession bind happens on 'playing' (after iOS AVAudioSession & audio output activate)
@@ -335,6 +459,9 @@ export class AudioEngine extends EventTarget {
 
     el.addEventListener('pause', () => {
       if (el !== this.audio || this._unlocking || this._switching) return;
+      this._clearPreEndTimer();
+      this._clearStallWatchdog();
+      this._clearCtxResumeTimer();
       if (this._msPendingRebind) {
         this._clearMediaSessionRebindTimer();
         this._bindMediaSession();
@@ -344,11 +471,27 @@ export class AudioEngine extends EventTarget {
       this._emit('pause');
     });
 
+    el.addEventListener('stalled', () => {
+      if (el !== this.audio || this._unlocking) return;
+      this._armStallWatchdog('stalled');
+    });
+
+    el.addEventListener('waiting', () => {
+      if (el !== this.audio || this._unlocking) return;
+      this._armStallWatchdog('waiting');
+    });
+
     el.addEventListener('timeupdate', () => {
       if (el !== this.audio || this._unlocking) return;
       const t = this.audio.currentTime;
       const dur = this.duration;
       if (!this.audio.paused && this.currentTrack) {
+        if (Number.isFinite(t) && t > 0.25) {
+          this._lastGoodTime = t;
+          if (this._stallTimer && Math.abs(t - this._stallSnapTime) >= 0.08) {
+            this._clearStallWatchdog();
+          }
+        }
         // Trigger one-shot stabilization flush once at least 0.15s of real audio has elapsed since 'playing'
         if (
           this._msStabilizedToken !== this._loadToken &&
@@ -370,22 +513,29 @@ export class AudioEngine extends EventTarget {
       } else if (
         document.hidden &&
         !this.audio.paused &&
+        !this.audio.loop &&
         this.currentTrack &&
         this._preEndToken !== this._loadToken &&
-        Number.isFinite(dur) && dur > 5 &&
-        dur - t <= 0.35 && dur - t > 0
+        Number.isFinite(dur) && dur > 5
       ) {
-        // Proactive pre-end transition while screen is locked: prevents iOS WebKit
-        // from tearing down the background audio session when a track hits natural 'ended'.
-        this._preEndToken = this._loadToken;
-        if (this.sleepTimerMode === 'end-of-track') {
-          this.clearSleepTimer();
-          this.pause();
-          this._emit('sleeptimer-triggered');
-        } else {
-          this._emit('ended');
+        const rate = this.audio.playbackRate || 1;
+        const realRem = (dur - t) / rate;
+        if (realRem <= 0.5 && realRem > 0) {
+          // Proactive pre-end transition while screen is locked: prevents iOS WebKit
+          // from tearing down the background audio session when a track hits natural 'ended'.
+          this._triggerPreEnd(this._loadToken);
+          return;
         }
-        return;
+        if (realRem <= 1.65 && realRem > 0.5 && !this._preEndTimer) {
+          // Under 1Hz iOS background timeupdate throttling, arm a short precision timer
+          // targeting ~0.3s before EOF (scaled by playbackRate) so natural 'ended' is caught 100%.
+          const token = this._loadToken;
+          const waitMs = Math.max(40, Math.round((realRem - 0.3) * 1000));
+          this._preEndTimer = setTimeout(() => {
+            this._preEndTimer = null;
+            this._triggerPreEnd(token);
+          }, waitMs);
+        }
       }
       this._emit('timeupdate', {
         currentTime: this.audio.currentTime,
@@ -410,6 +560,8 @@ export class AudioEngine extends EventTarget {
 
     el.addEventListener('ended', () => {
       if (el !== this.audio || this._unlocking || !this.currentTrack) return;
+      this._clearPreEndTimer();
+      this._clearStallWatchdog();
       if (this._preEndToken === this._loadToken) return; // already transitioned proactively
       if (this.sleepTimerMode === 'end-of-track') {
         this.clearSleepTimer();
@@ -422,8 +574,12 @@ export class AudioEngine extends EventTarget {
 
     el.addEventListener('error', () => {
       if (el !== this.audio || this._unlocking || !this.currentSourceUrl) return;
+      const wasPlaying = !this.audio.paused || this._switching;
       this._clearSwitching();
-      this._emit('error', { error: this.audio.error });
+      this._clearPreEndTimer();
+      this._clearStallWatchdog();
+      const resumeAt = Math.max(this.audio.currentTime || 0, this._lastGoodTime || 0);
+      this._emit('error', { error: this.audio.error, currentTime: resumeAt, wasPlaying });
     });
   }
 
@@ -532,6 +688,10 @@ export class AudioEngine extends EventTarget {
     return this.audio.currentTime || 0;
   }
 
+  get lastGoodTime() {
+    return this._lastGoodTime || this.audio.currentTime || 0;
+  }
+
   get duration() {
     const d = this.audio.duration;
     if (Number.isFinite(d) && d > 0) return d;
@@ -550,6 +710,10 @@ export class AudioEngine extends EventTarget {
   loadTrackUrl(track, url, { autoPlay = true, startAt = 0, artworkUrl = null, isBlob = false } = {}) {
     this._loadToken++;
     this._preEndToken = -1;
+    this._clearPreEndTimer();
+    this._clearStallWatchdog();
+    this._stallRetries = 0;
+    this._lastGoodTime = startAt > 0 ? startAt : 0;
     this._msStabilizedToken = -1;
     this._playingAtMs = 0;
     this._clearMediaSessionTimers();
@@ -571,6 +735,7 @@ export class AudioEngine extends EventTarget {
     this.currentTrack = track;
     this.artworkUrl = artworkUrl;
     this.clearABLoop();
+    this._syncNativeLoop();
 
     this.audio.src = url;
     this.audio.playbackRate = this.playbackRate;
@@ -593,13 +758,38 @@ export class AudioEngine extends EventTarget {
 
     if (startAt > 0) {
       const targetEl = this.audio;
-      const setStart = () => {
-        if (targetEl === this.audio && Number.isFinite(targetEl.duration) && startAt < targetEl.duration) {
-          targetEl.currentTime = startAt;
-        }
+      const token = this._loadToken;
+      let applied = false;
+      const cleanup = () => {
         targetEl.removeEventListener('loadedmetadata', setStart);
+        targetEl.removeEventListener('canplay', setStart);
       };
-      targetEl.addEventListener('loadedmetadata', setStart);
+      const setStart = () => {
+        if (applied || token !== this._loadToken || targetEl !== this.audio) {
+          cleanup();
+          return;
+        }
+        if (Number.isFinite(targetEl.duration) && targetEl.duration > 0) {
+          const clampedStart = Math.min(startAt, Math.max(0, targetEl.duration - 0.5));
+          if (clampedStart <= 0 || Math.abs(targetEl.currentTime - clampedStart) <= 0.35) {
+            applied = true;
+            cleanup();
+          } else if (!targetEl.seekable || targetEl.seekable.length > 0) {
+            try { targetEl.currentTime = clampedStart; } catch {}
+            if (Math.abs(targetEl.currentTime - clampedStart) <= 1.0) {
+              applied = true;
+              cleanup();
+            }
+          }
+        }
+      };
+      if (targetEl.readyState >= 1) {
+        setStart();
+      }
+      if (!applied) {
+        targetEl.addEventListener('loadedmetadata', setStart);
+        targetEl.addEventListener('canplay', setStart);
+      }
     }
 
     if (autoPlay) {
@@ -621,9 +811,7 @@ export class AudioEngine extends EventTarget {
     this._cancelSuspendAudioCtx();
     // Call play() first (synchronously within the gesture/ended/MediaSession tick); resume AudioContext in parallel
     const playPromise = this.audio.play();
-    if (this.audioCtx && (this.audioCtx.state === 'suspended' || this.audioCtx.state === 'interrupted')) {
-      this.audioCtx.resume().catch(() => {});
-    }
+    this._scheduleCtxResume(0);
     try {
       await playPromise;
       this.activated = true;
@@ -655,7 +843,13 @@ export class AudioEngine extends EventTarget {
   seek(seconds) {
     const dur = this.duration;
     if (!Number.isFinite(seconds)) return;
+    this._clearPreEndTimer();
+    this._clearStallWatchdog();
     const clamped = Math.max(0, Math.min(dur > 0 ? dur : seconds, seconds));
+    if (!Number.isFinite(dur) || dur <= 0 || clamped < dur - 2) {
+      this._preEndToken = -1;
+    }
+    this._lastGoodTime = clamped;
     this.audio.currentTime = clamped;
     this._updatePositionState();
     this._emit('timeupdate', { currentTime: clamped, duration: dur });
@@ -676,6 +870,7 @@ export class AudioEngine extends EventTarget {
     const r = Math.max(0.5, Math.min(2.0, Number(rate) || 1));
     this.playbackRate = r;
     this.audio.playbackRate = r;
+    this._clearPreEndTimer();
     this._updatePositionState();
     this._emit('ratechange', { playbackRate: r });
   }
@@ -696,9 +891,7 @@ export class AudioEngine extends EventTarget {
       this._setPlaybackAudioSession();
       this.audioCtx = new Ctx();
       this.audioCtx.onstatechange = () => {
-        if (!this.audio.paused && this.audioCtx && (this.audioCtx.state === 'suspended' || this.audioCtx.state === 'interrupted')) {
-          this.audioCtx.resume().catch(() => {});
-        }
+        this._scheduleCtxResume(0);
       };
       this.sourceNode = this.audioCtx.createMediaElementSource(this.audio);
       this.filters = EQ_BANDS.map((band, i) => {
@@ -741,9 +934,21 @@ export class AudioEngine extends EventTarget {
     const savedTime = this.currentTime;
     const savedSrc = this.currentSourceUrl;
     this._loadToken++;
+    this._preEndToken = -1;
+    this._lastGoodTime = savedTime;
+    this._clearPreEndTimer();
+    this._clearStallWatchdog();
+    this._clearCtxResumeTimer();
     this._msStabilizedToken = -1;
     this._playingAtMs = 0;
     this._clearMediaSessionTimers();
+
+    // Suppress transient 'pause' event on old element while swapping to clean native <audio>
+    this._clearSwitching();
+    if (wasPlaying) {
+      this._switching = true;
+      this._switchTimer = setTimeout(() => { this._switching = false; this._switchTimer = null; }, 2500);
+    }
 
     try {
       this.audio.pause();
@@ -766,18 +971,38 @@ export class AudioEngine extends EventTarget {
     }
     this.audio = fresh;
     this._bindAudioEvents(this.audio);
+    this._syncNativeLoop();
 
     if (savedSrc) {
       this.audio.src = savedSrc;
       this.audio.playbackRate = this.playbackRate;
       this._applyVolume(this.baseVolume);
-      const restorePos = () => {
-        if (savedTime > 0 && Number.isFinite(this.audio.duration) && savedTime < this.audio.duration) {
-          this.audio.currentTime = savedTime;
-        }
+      const token = this._loadToken;
+      let applied = false;
+      const cleanup = () => {
         this.audio.removeEventListener('loadedmetadata', restorePos);
+        this.audio.removeEventListener('canplay', restorePos);
+      };
+      const restorePos = () => {
+        if (applied || token !== this._loadToken) {
+          cleanup();
+          return;
+        }
+        if (savedTime > 0 && Number.isFinite(this.audio.duration) && savedTime < this.audio.duration) {
+          if (!this.audio.seekable || this.audio.seekable.length > 0) {
+            try { this.audio.currentTime = savedTime; } catch {}
+            if (Math.abs(this.audio.currentTime - savedTime) <= 1.0) {
+              applied = true;
+              cleanup();
+            }
+          }
+        } else if (Number.isFinite(this.audio.duration) && this.audio.duration > 0) {
+          applied = true;
+          cleanup();
+        }
       };
       this.audio.addEventListener('loadedmetadata', restorePos);
+      this.audio.addEventListener('canplay', restorePos);
       if (wasPlaying) {
         this.play();
       } else {
@@ -862,6 +1087,7 @@ export class AudioEngine extends EventTarget {
   setSleepTimerEndOfTrack() {
     this.clearSleepTimer();
     this.sleepTimerMode = 'end-of-track';
+    this._syncNativeLoop();
     this._emit('sleeptimer-update', this.getSleepTimerState());
   }
 
@@ -873,6 +1099,7 @@ export class AudioEngine extends EventTarget {
     this._sleepLastSec = -1;
     this.sleepTimerMode = 'off';
     this.sleepEndTime = 0;
+    this._syncNativeLoop();
     this._applyVolume(this.baseVolume);
     this._emit('sleeptimer-update', this.getSleepTimerState());
   }
@@ -894,6 +1121,7 @@ export class AudioEngine extends EventTarget {
     if (this.loopB !== null && this.loopB <= this.loopA) {
       this.loopB = null;
     }
+    this._syncNativeLoop();
     this._emit('abloop-change', { loopA: this.loopA, loopB: this.loopB });
   }
 
@@ -904,6 +1132,7 @@ export class AudioEngine extends EventTarget {
     if (time > this.loopA + 0.3) {
       this.loopB = time;
       this.audio.currentTime = this.loopA;
+      this._syncNativeLoop();
       this._emit('abloop-change', { loopA: this.loopA, loopB: this.loopB });
     }
   }
@@ -911,6 +1140,7 @@ export class AudioEngine extends EventTarget {
   clearABLoop() {
     this.loopA = null;
     this.loopB = null;
+    this._syncNativeLoop();
     this._emit('abloop-change', { loopA: null, loopB: null });
   }
 }

@@ -1,5 +1,5 @@
-﻿const APP_VERSION = '1.9.14';
-const CACHE_NAME = 'aura-music-shell-v26';
+﻿const APP_VERSION = '1.9.15';
+const CACHE_NAME = 'aura-music-shell-v27';
 const DB_NAME = 'AuraMusicDB';
 const APP_SHELL = [
   './',
@@ -16,16 +16,72 @@ const APP_SHELL = [
 
 const STATIC_MEDIA_RE = /\.(png|svg|jpg|jpeg|webp|ico)$/i;
 
-// Keep up to 3 tracks (prev, current, next) warm in SW RAM so Lock Screen Next/Back
-// HTTP 206 byte-range requests resolve in <1ms without cold-opening IndexedDB in background.
-const MAX_AUDIO_CACHE_ITEMS = 3;
-const MAX_AUDIO_CACHE_BYTES = 64 * 1024 * 1024;
+// Keep up to 2 tracks (current + next) warm in SW RAM within a strict 28MB budget
+// to avoid iOS Jetsam background kills while keeping HTTP 206 byte-range responses <1ms.
+const MAX_AUDIO_CACHE_ITEMS = 2;
+const MAX_AUDIO_CACHE_BYTES = 28 * 1024 * 1024;
 const audioCache = new Map(); // trackId -> { id, buffer, mimeType, bytes }
+const inFlightReads = new Map(); // trackId -> Promise<record|null> (dedups parallel AVPlayer Range reads)
 let audioCacheBytes = 0;
+let activeTrackId = null;
+let swDbPromise = null;
 
-function putAudioCache(trackId, record) {
+function resetSwDb() {
+  swDbPromise = null;
+}
+
+function getSwDb() {
+  if (swDbPromise) return swDbPromise;
+  swDbPromise = new Promise((resolve, reject) => {
+    let openReq;
+    try {
+      openReq = indexedDB.open(DB_NAME);
+    } catch (err) {
+      swDbPromise = null;
+      reject(err);
+      return;
+    }
+    openReq.onerror = () => {
+      swDbPromise = null;
+      reject(openReq.error || new Error('IDB open failed'));
+    };
+    openReq.onblocked = () => {
+      swDbPromise = null;
+      reject(new Error('IDB open blocked'));
+    };
+    openReq.onsuccess = () => {
+      const db = openReq.result;
+      if (!db.objectStoreNames.contains('audioData')) {
+        db.close();
+        swDbPromise = null;
+        resolve(null);
+        return;
+      }
+      db.onversionchange = () => {
+        try { db.close(); } catch {}
+        swDbPromise = null;
+      };
+      db.onclose = () => {
+        swDbPromise = null;
+      };
+      resolve(db);
+    };
+  });
+  return swDbPromise;
+}
+
+function putAudioCache(trackId, record, { isWarm = false } = {}) {
   if (!trackId || !record?.buffer) return;
   const bytes = record.buffer.byteLength || 0;
+
+  // Never let a background prefetch evict the currently streaming track under RAM budget
+  if (isWarm && activeTrackId && trackId !== activeTrackId && audioCache.has(activeTrackId)) {
+    const activeBytes = audioCache.get(activeTrackId)?.bytes || 0;
+    if (activeBytes + bytes > MAX_AUDIO_CACHE_BYTES) {
+      return;
+    }
+  }
+
   if (audioCache.has(trackId)) {
     const old = audioCache.get(trackId);
     audioCacheBytes -= old.bytes || 0;
@@ -35,13 +91,59 @@ function putAudioCache(trackId, record) {
   audioCache.set(trackId, entry);
   audioCacheBytes += bytes;
 
-  // Evict oldest entries while keeping at least the most recently added track
+  // Evict oldest non-active entries first while keeping at least the most recently needed track
   while (audioCache.size > 1 && (audioCache.size > MAX_AUDIO_CACHE_ITEMS || audioCacheBytes > MAX_AUDIO_CACHE_BYTES)) {
-    const oldestKey = audioCache.keys().next().value;
-    const old = audioCache.get(oldestKey);
+    let victimKey = null;
+    for (const key of audioCache.keys()) {
+      if (key !== trackId && key !== activeTrackId) {
+        victimKey = key;
+        break;
+      }
+    }
+    if (!victimKey) {
+      for (const key of audioCache.keys()) {
+        if (key !== trackId) {
+          victimKey = key;
+          break;
+        }
+      }
+    }
+    if (!victimKey) break;
+    const old = audioCache.get(victimKey);
     audioCacheBytes -= old?.bytes || 0;
-    audioCache.delete(oldestKey);
+    audioCache.delete(victimKey);
   }
+}
+
+async function readAudioOnceFromDb(trackId) {
+  const db = await getSwDb();
+  if (!db) return null;
+  return new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = db.transaction('audioData', 'readonly');
+    } catch (err) {
+      resetSwDb();
+      reject(err);
+      return;
+    }
+    const req = tx.objectStore('audioData').get(trackId);
+    req.onsuccess = () => {
+      const rec = req.result || null;
+      if (rec && rec.buffer) {
+        resolve({
+          id: trackId,
+          buffer: rec.buffer,
+          mimeType: rec.mimeType || 'audio/mpeg'
+        });
+      } else {
+        resolve(null);
+      }
+    };
+    req.onerror = () => reject(req.error || new Error('IDB get failed'));
+    tx.onerror = () => reject(tx.error || new Error('IDB tx error'));
+    tx.onabort = () => reject(tx.error || new Error('IDB tx aborted'));
+  });
 }
 
 function readAudioFromIndexedDB(trackId) {
@@ -52,71 +154,71 @@ function readAudioFromIndexedDB(trackId) {
     audioCache.set(trackId, hit);
     return Promise.resolve(hit);
   }
-  return new Promise((resolve, reject) => {
-    const openReq = indexedDB.open(DB_NAME);
-    openReq.onerror = () => reject(openReq.error);
-    openReq.onsuccess = () => {
-      const db = openReq.result;
-      if (!db.objectStoreNames.contains('audioData')) {
-        db.close();
-        resolve(null);
-        return;
-      }
-      const tx = db.transaction('audioData', 'readonly');
-      const req = tx.objectStore('audioData').get(trackId);
-      req.onsuccess = () => {
-        const rec = req.result || null;
-        db.close();
-        if (rec && rec.buffer) {
-          const record = {
-            id: trackId,
-            buffer: rec.buffer,
-            mimeType: rec.mimeType || 'audio/mpeg'
-          };
-          putAudioCache(trackId, record);
-          resolve(record);
-        } else {
-          resolve(null);
+  if (inFlightReads.has(trackId)) {
+    return inFlightReads.get(trackId);
+  }
+
+  const job = (async () => {
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const record = await readAudioOnceFromDb(trackId);
+        if (record && record.buffer) {
+          putAudioCache(trackId, record, { isWarm: false });
+          return record;
         }
-      };
-      req.onerror = () => {
-        db.close();
-        reject(req.error);
-      };
-    };
+        return null;
+      } catch (err) {
+        lastErr = err;
+        resetSwDb();
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      }
+    }
+    throw lastErr;
+  })().finally(() => {
+    inFlightReads.delete(trackId);
   });
+
+  inFlightReads.set(trackId, job);
+  return job;
 }
 
 async function warmAudioCacheIds(trackIds) {
   const unique = Array.from(new Set((trackIds || []).filter(Boolean))).slice(0, MAX_AUDIO_CACHE_ITEMS);
-  const missing = unique.filter((id) => !audioCache.has(id));
+  if (unique.length) activeTrackId = unique[0];
+  const missing = unique.filter((id) => !audioCache.has(id) && !inFlightReads.has(id));
   if (!missing.length) return;
-  return new Promise((resolve) => {
-    const openReq = indexedDB.open(DB_NAME);
-    openReq.onerror = () => resolve();
-    openReq.onsuccess = () => {
-      const db = openReq.result;
-      if (!db.objectStoreNames.contains('audioData')) {
-        db.close();
+  try {
+    const db = await getSwDb();
+    if (!db) return;
+    await new Promise((resolve) => {
+      let tx;
+      try {
+        tx = db.transaction('audioData', 'readonly');
+      } catch {
+        resetSwDb();
         resolve();
         return;
       }
-      const tx = db.transaction('audioData', 'readonly');
       const store = tx.objectStore('audioData');
       for (const id of missing) {
         const req = store.get(id);
         req.onsuccess = () => {
           const rec = req.result;
           if (rec && rec.buffer) {
-            putAudioCache(id, { id, buffer: rec.buffer, mimeType: rec.mimeType || 'audio/mpeg' });
+            putAudioCache(id, { id, buffer: rec.buffer, mimeType: rec.mimeType || 'audio/mpeg' }, { isWarm: id !== activeTrackId });
           }
         };
       }
-      tx.oncomplete = () => { db.close(); resolve(); };
-      tx.onerror = () => { db.close(); resolve(); };
-      tx.onabort = () => { db.close(); resolve(); };
-    };
-  });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch {
+    resetSwDb();
+  }
 }
 
 async function handleOfflineAudioRequest(request, url) {
@@ -124,9 +226,10 @@ async function handleOfflineAudioRequest(request, url) {
     const rawId = url.pathname.split('/offline-audio/').pop() || '';
     const trackId = decodeURIComponent(rawId);
     if (!trackId) return new Response('Missing track ID', { status: 400 });
+    activeTrackId = trackId;
 
     const record = await readAudioFromIndexedDB(trackId);
-    if (!record || !record.buffer) {
+    if (!record || !record.buffer || !record.buffer.byteLength) {
       return new Response('Audio not found', { status: 404 });
     }
 
@@ -134,11 +237,12 @@ async function handleOfflineAudioRequest(request, url) {
     const buffer = record.buffer;
     const total = buffer.byteLength;
     const mime = record.mimeType || 'audio/mpeg';
+    const etag = `"${trackId}-${total}"`;
     const rangeHeader = request.headers.get('range');
 
     if (rangeHeader) {
       const match = /bytes=(\d*)-(\d*)/i.exec(rangeHeader);
-      if (!match) {
+      if (!match || (match[1] === '' && match[2] === '')) {
         return new Response(null, {
           status: 416,
           headers: { 'Content-Range': `bytes */${total}` }
@@ -178,7 +282,8 @@ async function handleOfflineAudioRequest(request, url) {
           'Content-Length': String(chunkLen),
           'Content-Range': `bytes ${start}-${end}/${total}`,
           'Accept-Ranges': 'bytes',
-          'Cache-Control': 'no-store'
+          'ETag': etag,
+          'Cache-Control': 'private, max-age=3600'
         }
       });
     }
@@ -189,7 +294,8 @@ async function handleOfflineAudioRequest(request, url) {
         'Content-Type': mime,
         'Content-Length': String(total),
         'Accept-Ranges': 'bytes',
-        'Cache-Control': 'no-store'
+        'ETag': etag,
+        'Cache-Control': 'private, max-age=3600'
       }
     });
   } catch {
@@ -198,6 +304,9 @@ async function handleOfflineAudioRequest(request, url) {
 }
 
 self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'KEEPALIVE_AUDIO') {
+    return;
+  }
   if (event.data && event.data.type === 'PING_AUDIO_STREAM') {
     event.ports?.[0]?.postMessage({ ok: true, version: CACHE_NAME, appVersion: APP_VERSION });
     return;
@@ -210,9 +319,11 @@ self.addEventListener('message', (event) => {
     if (!event.data.trackId) {
       audioCache.clear();
       audioCacheBytes = 0;
+      activeTrackId = null;
     } else if (audioCache.has(event.data.trackId)) {
       audioCacheBytes -= audioCache.get(event.data.trackId)?.bytes || 0;
       audioCache.delete(event.data.trackId);
+      if (activeTrackId === event.data.trackId) activeTrackId = null;
     }
   }
 });

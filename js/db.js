@@ -52,10 +52,42 @@ export function openDB() {
         db.createObjectStore('meta', { keyPath: 'key' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('Không thể mở IndexedDB'));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        try { db.close(); } catch {}
+        dbPromise = null;
+      };
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error || new Error('Không thể mở IndexedDB'));
+    };
+    req.onblocked = () => {
+      dbPromise = null;
+      reject(new Error('IndexedDB đang bị chặn bởi phiên khác'));
+    };
   });
   return dbPromise;
+}
+
+// Re-open IndexedDB once automatically if iOS WebKit silently closed the background DB handle
+async function openTx(storeNames, mode = 'readonly') {
+  let db = await openDB();
+  try {
+    return db.transaction(storeNames, mode);
+  } catch (err) {
+    if (err?.name === 'InvalidStateError' || err?.name === 'UnknownError') {
+      dbPromise = null;
+      db = await openDB();
+      return db.transaction(storeNames, mode);
+    }
+    throw err;
+  }
 }
 
 function txDone(tx) {
@@ -74,8 +106,7 @@ function reqPromise(req) {
 }
 
 export async function addTrack(trackMeta, arrayBuffer, mimeType, coverDataUrl = null) {
-  const db = await openDB();
-  const tx = db.transaction(['tracks', 'audioData', 'covers'], 'readwrite');
+  const tx = await openTx(['tracks', 'audioData', 'covers'], 'readwrite');
   tx.objectStore('tracks').put(trackMeta);
   if (coverDataUrl) {
     tx.objectStore('covers').put({ id: trackMeta.id, dataUrl: coverDataUrl });
@@ -90,38 +121,33 @@ export async function addTrack(trackMeta, arrayBuffer, mimeType, coverDataUrl = 
 }
 
 export async function getAllTracks() {
-  const db = await openDB();
-  const tx = db.transaction('tracks', 'readonly');
+  const tx = await openTx('tracks', 'readonly');
   const tracks = await reqPromise(tx.objectStore('tracks').getAll());
   return tracks.sort((a, b) => (b.dateAdded || 0) - (a.dateAdded || 0));
 }
 
 export async function getTrackAudioBlob(id) {
-  const db = await openDB();
-  const tx = db.transaction('audioData', 'readonly');
+  const tx = await openTx('audioData', 'readonly');
   const record = await reqPromise(tx.objectStore('audioData').get(id));
   if (!record || !record.buffer) return null;
   return new Blob([record.buffer], { type: record.mimeType || 'audio/mpeg' });
 }
 
 export async function getCover(id) {
-  const db = await openDB();
-  const tx = db.transaction('covers', 'readonly');
+  const tx = await openTx('covers', 'readonly');
   const row = await reqPromise(tx.objectStore('covers').get(id));
   return row ? row.dataUrl : null;
 }
 
 export async function setCover(id, dataUrl) {
-  const db = await openDB();
-  const tx = db.transaction('covers', 'readwrite');
+  const tx = await openTx('covers', 'readwrite');
   if (dataUrl) tx.objectStore('covers').put({ id, dataUrl });
   else tx.objectStore('covers').delete(id);
   await txDone(tx);
 }
 
 export async function updateTrackMeta(id, patch) {
-  const db = await openDB();
-  const tx = db.transaction('tracks', 'readwrite');
+  const tx = await openTx('tracks', 'readwrite');
   const store = tx.objectStore('tracks');
   const existing = await reqPromise(store.get(id));
   if (!existing) return null;
@@ -132,8 +158,7 @@ export async function updateTrackMeta(id, patch) {
 }
 
 export async function deleteTrack(id) {
-  const db = await openDB();
-  const tx = db.transaction(['tracks', 'audioData', 'covers', 'playlists'], 'readwrite');
+  const tx = await openTx(['tracks', 'audioData', 'covers', 'playlists'], 'readwrite');
   tx.objectStore('tracks').delete(id);
   tx.objectStore('audioData').delete(id);
   tx.objectStore('covers').delete(id);
@@ -151,8 +176,7 @@ export async function deleteTrack(id) {
 }
 
 export async function clearAllTracks() {
-  const db = await openDB();
-  const tx = db.transaction(['tracks', 'audioData', 'covers', 'playlists'], 'readwrite');
+  const tx = await openTx(['tracks', 'audioData', 'covers', 'playlists'], 'readwrite');
   tx.objectStore('tracks').clear();
   tx.objectStore('audioData').clear();
   tx.objectStore('covers').clear();
@@ -167,45 +191,39 @@ export async function clearAllTracks() {
 }
 
 export async function getAllPlaylists() {
-  const db = await openDB();
-  const tx = db.transaction('playlists', 'readonly');
+  const tx = await openTx('playlists', 'readonly');
   const playlists = await reqPromise(tx.objectStore('playlists').getAll());
   return playlists.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
 export async function savePlaylist(playlist) {
-  const db = await openDB();
-  const tx = db.transaction('playlists', 'readwrite');
+  const tx = await openTx('playlists', 'readwrite');
   tx.objectStore('playlists').put(playlist);
   await txDone(tx);
   return playlist;
 }
 
 export async function deletePlaylist(id) {
-  const db = await openDB();
-  const tx = db.transaction('playlists', 'readwrite');
+  const tx = await openTx('playlists', 'readwrite');
   tx.objectStore('playlists').delete(id);
   await txDone(tx);
 }
 
 export async function getSetting(key, fallback = null) {
-  const db = await openDB();
-  const tx = db.transaction('meta', 'readonly');
+  const tx = await openTx('meta', 'readonly');
   const row = await reqPromise(tx.objectStore('meta').get(key));
   return row ? row.value : fallback;
 }
 
 export async function setSetting(key, value) {
-  const db = await openDB();
-  const tx = db.transaction('meta', 'readwrite');
+  const tx = await openTx('meta', 'readwrite');
   tx.objectStore('meta').put({ key, value });
   await txDone(tx);
 }
 
 export async function setSettings(entries) {
   if (!entries || !entries.length) return;
-  const db = await openDB();
-  const tx = db.transaction('meta', 'readwrite');
+  const tx = await openTx('meta', 'readwrite');
   const store = tx.objectStore('meta');
   for (const [key, value] of entries) {
     store.put({ key, value });
@@ -215,8 +233,7 @@ export async function setSettings(entries) {
 
 // Single-transaction startup snapshot (replaces 20+ sequential IndexedDB transactions on iOS Safari)
 export async function loadInitialSnapshot() {
-  const db = await openDB();
-  const tx = db.transaction(['meta', 'tracks', 'playlists'], 'readonly');
+  const tx = await openTx(['meta', 'tracks', 'playlists'], 'readonly');
   const [metaRows, tracks, playlists] = await Promise.all([
     reqPromise(tx.objectStore('meta').getAll()),
     reqPromise(tx.objectStore('tracks').getAll()),
